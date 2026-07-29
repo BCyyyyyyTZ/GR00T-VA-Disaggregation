@@ -7,7 +7,8 @@ cd "${REPO_ROOT}"
 
 GPU_ID="${GPU_ID:-0}"
 PORT="${PORT:-5555}"
-MODEL_PATH="${MODEL_PATH:-nvidia/GR00T-N1.5-3B}"
+# Local checkout next to the repo (…/models/GR00T-N1.5-3B); override with MODEL_PATH=…
+MODEL_PATH="${MODEL_PATH:-${REPO_ROOT}/../models/GR00T-N1.5-3B}"
 DATA_CONFIG="${DATA_CONFIG:-fourier_gr1_arms_waist}"
 EMBODIMENT_TAG="${EMBODIMENT_TAG:-gr1}"
 RUN_MODE="${RUN_MODE:-profile}"
@@ -26,9 +27,18 @@ MAX_VLM_BATCH_SIZE="${MAX_VLM_BATCH_SIZE:-8}"
 MAX_VLM_WAIT_MS="${MAX_VLM_WAIT_MS:-1.0}"
 BASELINE_BATCH_SIZE="${BASELINE_BATCH_SIZE:-8}"
 BASELINE_WAIT_MS="${BASELINE_WAIT_MS:-1.0}"
-DENOISING_STEPS="${DENOISING_STEPS:-4}"
-PYTHON_BIN="${PYTHON_BIN:-python}"
+DENOISING_STEPS="${DENOISING_STEPS:-5}"
+PYTHON_BIN="${PYTHON_BIN:-${REPO_ROOT}/.venv/bin/python}"
 PYTORCH_COMPILE_MODE="${PYTORCH_COMPILE_MODE:-}"
+
+if [[ ! -x "${PYTHON_BIN}" ]]; then
+  echo "PYTHON_BIN=${PYTHON_BIN} is missing or not executable" >&2
+  exit 1
+fi
+if [[ ! -e "${MODEL_PATH}" ]]; then
+  echo "MODEL_PATH=${MODEL_PATH} does not exist" >&2
+  exit 1
+fi
 
 append_pytorch_compile_mode_arg() {
   local -n cmd_ref="$1"

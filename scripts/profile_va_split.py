@@ -94,17 +94,33 @@ def _percentile(values: list[float], percentile: float) -> float:
 
 
 def cuda_memory_summary() -> dict[str, float | str]:
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or torch.cuda.device_count() <= 0:
         return {"cuda": "unavailable"}
     device = torch.device("cuda:0")
-    allocated = torch.cuda.max_memory_allocated(device) / (1024**3)
-    reserved = torch.cuda.max_memory_reserved(device) / (1024**3)
+    try:
+        allocated = torch.cuda.max_memory_allocated(device) / (1024**3)
+        reserved = torch.cuda.max_memory_reserved(device) / (1024**3)
+        gpu_name = torch.cuda.get_device_name(device)
+    except RuntimeError:
+        # Parent process in VA-split may not own a CUDA context.
+        return {"cuda": "unavailable_in_process"}
     return {
         "cuda": "available",
         "peak_allocated_gb": round(allocated, 4),
         "peak_reserved_gb": round(reserved, 4),
-        "gpu_name": torch.cuda.get_device_name(device),
+        "gpu_name": gpu_name,
     }
+
+
+def reset_cuda_peak_memory_stats() -> None:
+    if not torch.cuda.is_available() or torch.cuda.device_count() <= 0:
+        return
+    try:
+        torch.cuda.reset_peak_memory_stats(torch.device("cuda:0"))
+    except RuntimeError:
+        # Split modes run model workers in child processes; the profiler parent
+        # can see CUDA as available without a usable local device context.
+        return
 
 
 def build_policy(args: argparse.Namespace):
@@ -303,8 +319,7 @@ def main(argv: list[str] | None = None) -> int:
 
     policy, sample_obs, dataset_path = build_policy(args)
     try:
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats(torch.device("cuda:0"))
+        reset_cuda_peak_memory_stats()
         workload = run_workload(policy, sample_obs, args)
         result = {
             "mode": args.mode,
