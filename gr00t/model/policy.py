@@ -14,8 +14,11 @@
 # limitations under the License.
 
 import json
+import contextlib
+import functools
 from abc import ABC, abstractmethod
 from pathlib import Path
+import threading
 from typing import Any, Dict, Optional, Union
 
 import numpy as np
@@ -30,6 +33,107 @@ from gr00t.data.transform.base import ComposedModalityTransform
 from gr00t.model.gr00t_n1 import GR00T_N1_5
 
 COMPUTE_DTYPE = torch.bfloat16
+PYTORCH_COMPILE_MODES = frozenset(
+    {
+        "default",
+        "reduce-overhead",
+        "max-autotune",
+        "max-autotune-no-cudagraphs",
+    }
+)
+
+
+def _mps_env_updates(sm_percent: int) -> dict[str, str | None]:
+    if sm_percent > 0:
+        return {"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(sm_percent)}
+    return {"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": None}
+
+
+def _prepare_gr00t_policy_model(
+    model_path: str,
+    device: Union[int, str],
+    modality_config: Dict[str, ModalityConfig],
+    denoising_steps: Optional[int],
+    pytorch_compile_mode: str | None = None,
+    compile_va_split_api: bool = False,
+):
+    model = GR00T_N1_5.from_pretrained(model_path, torch_dtype=COMPUTE_DTYPE)
+    model.eval()
+    _resize_action_head_for_modality(model, modality_config)
+    if denoising_steps is not None and hasattr(model.action_head, "num_inference_timesteps"):
+        model.action_head.num_inference_timesteps = denoising_steps
+    model.to(device=device)  # type: ignore
+    _compile_gr00t_policy_model(
+        model,
+        pytorch_compile_mode=pytorch_compile_mode,
+        compile_va_split_api=compile_va_split_api,
+    )
+    return model
+
+
+def normalize_pytorch_compile_mode(pytorch_compile_mode: str | None) -> str | None:
+    if pytorch_compile_mode is None:
+        return None
+    mode = str(pytorch_compile_mode).strip()
+    if mode.lower() in {"", "none", "null", "off", "false"}:
+        return None
+    if mode not in PYTORCH_COMPILE_MODES:
+        valid_modes = ", ".join(sorted(PYTORCH_COMPILE_MODES))
+        raise ValueError(
+            f"Unsupported torch.compile mode {pytorch_compile_mode!r}; "
+            f"expected one of: {valid_modes}"
+        )
+    return mode
+
+
+def _compile_gr00t_policy_model(
+    model,
+    *,
+    pytorch_compile_mode: str | None,
+    compile_va_split_api: bool,
+) -> None:
+    compile_mode = normalize_pytorch_compile_mode(pytorch_compile_mode)
+    if compile_mode is None:
+        return
+    if not hasattr(torch, "compile"):
+        raise RuntimeError("torch.compile is unavailable in this PyTorch build")
+
+    target_names = (
+        ("build_prefix_feature", "denoise_one_batch")
+        if compile_va_split_api
+        else ("get_action",)
+    )
+    print(
+        "Policy: Enabling torch.compile for "
+        f"{', '.join(target_names)} (mode={compile_mode}, dynamic=True)"
+    )
+    for target_name in target_names:
+        setattr(
+            model,
+            target_name,
+            torch.compile(getattr(model, target_name), mode=compile_mode, dynamic=True),
+        )
+
+
+def _resize_action_head_for_modality(model, modality_config: Dict[str, ModalityConfig]) -> None:
+    expected_action_horizon = len(modality_config["action"].delta_indices)
+    if expected_action_horizon == model.action_head.config.action_horizon:
+        return
+    print(
+        f"Policy: Recreating action head with action_horizon {expected_action_horizon} "
+        f"(was {model.action_head.config.action_horizon})"
+    )
+    new_action_head_config = model.action_head.config
+    new_action_head_config.action_horizon = expected_action_horizon
+
+    from gr00t.model.action_head.flow_matching_action_head import FlowmatchingActionHead
+
+    new_action_head = FlowmatchingActionHead(new_action_head_config)
+    new_action_head.load_state_dict(model.action_head.state_dict(), strict=False)
+    model.action_head = new_action_head
+    model.config.action_horizon = expected_action_horizon
+    model.action_horizon = expected_action_horizon
+    model.config.action_head_cfg["action_horizon"] = expected_action_horizon
 
 
 class BasePolicy(ABC):
@@ -70,6 +174,16 @@ class Gr00tPolicy(BasePolicy):
         modality_transform: ComposedModalityTransform,
         denoising_steps: Optional[int] = None,
         device: Union[int, str] = "cuda" if torch.cuda.is_available() else "cpu",
+        use_va_split: bool = False,
+        va_split_runtime: object | None = None,
+        va_split_max_ae_batch_size: int = 999,
+        va_split_max_vlm_batch_size: int = 8,
+        va_split_max_vlm_wait_ms: float = 1.0,
+        va_split_max_prefix_slots: int | None = None,
+        va_split_result_timeout_s: float = 120.0,
+        vlm_sm_percent: int = 0,
+        ae_sm_percent: int = 0,
+        pytorch_compile_mode: str | None = None,
     ):
         """
         Initialize the Gr00tPolicy.
@@ -97,6 +211,11 @@ class Gr00tPolicy(BasePolicy):
         self._modality_transform.eval()  # set this to eval mode
         self.model_path = Path(model_path)
         self.device = device
+        self._denoising_steps = denoising_steps
+        self._use_va_split = use_va_split
+        self._pytorch_compile_mode = normalize_pytorch_compile_mode(pytorch_compile_mode)
+        self._va_split_runtime = va_split_runtime
+        self._last_policy_timing = threading.local()
 
         # Convert string embodiment tag to EmbodimentTag enum if needed
         if isinstance(embodiment_tag, str):
@@ -104,19 +223,42 @@ class Gr00tPolicy(BasePolicy):
         else:
             self.embodiment_tag = embodiment_tag
 
-        # Load model
-        self._load_model(model_path)
+        self.model = None
+        if not self._use_va_split:
+            self._load_model(model_path)
         # Load transforms
         self._load_metadata(self.model_path / "experiment_cfg")
         # Load horizons
         self._load_horizons()
 
-        if denoising_steps is not None:
+        if denoising_steps is not None and self.model is not None:
             if hasattr(self.model, "action_head") and hasattr(
                 self.model.action_head, "num_inference_timesteps"
             ):
                 self.model.action_head.num_inference_timesteps = denoising_steps
                 print(f"Set action denoising steps to {denoising_steps}")
+        if self._use_va_split and self._va_split_runtime is None:
+            from gr00t.serving.va_split.runtime import ProcessVASplitRuntime
+
+            self._va_split_runtime = ProcessVASplitRuntime(
+                model_factory=functools.partial(
+                    _prepare_gr00t_policy_model,
+                    str(self.model_path),
+                    self.device,
+                    self._modality_config,
+                    denoising_steps,
+                    self._pytorch_compile_mode,
+                    True,
+                ),
+                device=str(self.device),
+                max_ae_batch_size=va_split_max_ae_batch_size,
+                max_vlm_batch_size=va_split_max_vlm_batch_size,
+                max_vlm_wait_ms=va_split_max_vlm_wait_ms,
+                max_prefix_slots=va_split_max_prefix_slots,
+                result_timeout_s=va_split_result_timeout_s,
+                vlm_env_updates=_mps_env_updates(vlm_sm_percent),
+                ae_env_updates=_mps_env_updates(ae_sm_percent),
+            )
 
     def apply_transforms(self, obs: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -178,20 +320,57 @@ class Gr00tPolicy(BasePolicy):
                 obs_copy[k] = np.array(v)
 
         normalized_input = self.apply_transforms(obs_copy)
-        normalized_action = self._get_action_from_normalized_input(normalized_input)
+        normalized_action = self._get_action_from_normalized_input(
+            normalized_input,
+            is_batch=is_batch,
+        )
         unnormalized_action = self._get_unnormalized_action(normalized_action)
 
         if not is_batch:
             unnormalized_action = squeeze_dict_values(unnormalized_action)
         return unnormalized_action
 
-    def _get_action_from_normalized_input(self, normalized_input: Dict[str, Any]) -> torch.Tensor:
+    def _get_action_from_normalized_input(
+        self,
+        normalized_input: Dict[str, Any],
+        *,
+        is_batch: bool = True,
+    ) -> torch.Tensor:
+        if self._use_va_split:
+            return self._get_action_from_normalized_input_split(
+                normalized_input,
+                is_batch=is_batch,
+            )
         # Set up autocast context if needed
-        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=COMPUTE_DTYPE):
+        autocast_context = (
+            torch.autocast(device_type="cuda", dtype=COMPUTE_DTYPE)
+            if str(self.device).startswith("cuda")
+            else contextlib.nullcontext()
+        )
+        with torch.inference_mode(), autocast_context:
+            assert self.model is not None
             model_pred = self.model.get_action(normalized_input)
 
         normalized_action = model_pred["action_pred"].float()
         return normalized_action
+
+    def _get_action_from_normalized_input_split(
+        self,
+        normalized_input: Dict[str, Any],
+        *,
+        is_batch: bool,
+    ) -> torch.Tensor:
+        if self._va_split_runtime is None:
+            raise RuntimeError("VA split runtime is not initialized")
+        sample_kwargs = {}
+        if self._denoising_steps is not None:
+            sample_kwargs["num_steps"] = int(self._denoising_steps)
+        if is_batch:
+            runtime_result = self._va_split_runtime.infer_batch(normalized_input, sample_kwargs)
+        else:
+            runtime_result = self._va_split_runtime.infer(normalized_input, sample_kwargs)
+        self._last_policy_timing.value = dict(runtime_result.timing or {})
+        return runtime_result.actions.float()
 
     def _get_unnormalized_action(self, normalized_action: torch.Tensor) -> Dict[str, Any]:
         return self.unapply_transforms({"action": normalized_action.cpu()})
@@ -223,12 +402,18 @@ class Gr00tPolicy(BasePolicy):
     @property
     def denoising_steps(self) -> int:
         """Get the number of denoising steps."""
-        return self.model.action_head.num_inference_timesteps
+        if self.model is not None:
+            return self.model.action_head.num_inference_timesteps
+        if self._denoising_steps is None:
+            raise RuntimeError("denoising_steps is unavailable before split worker model load")
+        return int(self._denoising_steps)
 
     @denoising_steps.setter
     def denoising_steps(self, value: int):
         """Set the number of denoising steps."""
-        self.model.action_head.num_inference_timesteps = value
+        self._denoising_steps = int(value)
+        if self.model is not None:
+            self.model.action_head.num_inference_timesteps = value
 
     def _check_state_is_batched(self, obs: Dict[str, Any]) -> bool:
         for k, v in obs.items():
@@ -237,44 +422,14 @@ class Gr00tPolicy(BasePolicy):
         return True
 
     def _load_model(self, model_path):
-        model = GR00T_N1_5.from_pretrained(model_path, torch_dtype=COMPUTE_DTYPE)
-        model.eval()  # Set model to eval mode
-
-        # Update action_horizon to match modality config
-        # Get the expected action horizon from the modality config
-        expected_action_horizon = len(self._modality_config["action"].delta_indices)
-
-        if expected_action_horizon != model.action_head.config.action_horizon:
-            print(
-                f"Policy: Recreating action head with action_horizon {expected_action_horizon} (was {model.action_head.config.action_horizon})"
-            )
-
-            # Update the action head config
-            new_action_head_config = model.action_head.config
-            new_action_head_config.action_horizon = expected_action_horizon
-
-            # Import the FlowmatchingActionHead class
-            from gr00t.model.action_head.flow_matching_action_head import (
-                FlowmatchingActionHead,
-            )
-
-            # Create new action head with updated config
-            new_action_head = FlowmatchingActionHead(new_action_head_config)
-
-            # Copy the weights from the old action head to the new one
-            new_action_head.load_state_dict(model.action_head.state_dict(), strict=False)
-
-            # Replace the action head
-            model.action_head = new_action_head
-
-            # Update model config AND the action_head_cfg dictionary that gets saved
-            model.config.action_horizon = expected_action_horizon
-            model.action_horizon = expected_action_horizon
-            model.config.action_head_cfg["action_horizon"] = expected_action_horizon
-
-        model.to(device=self.device)  # type: ignore
-
-        self.model = model
+        self.model = _prepare_gr00t_policy_model(
+            str(model_path),
+            self.device,
+            self._modality_config,
+            self._denoising_steps,
+            self._pytorch_compile_mode,
+            False,
+        )
 
     def _load_metadata(self, exp_cfg_dir: Path):
         """Load the transforms for the model."""
@@ -325,6 +480,17 @@ class Gr00tPolicy(BasePolicy):
             ), f"{delta_indices=}"
             # And the step is positive
             assert (delta_indices[1] - delta_indices[0]) > 0, f"{delta_indices=}"
+
+    def get_last_policy_timing(self) -> dict[str, float]:
+        return dict(getattr(self._last_policy_timing, "value", {}))
+
+    def shutdown(self) -> None:
+        runtime = self._va_split_runtime
+        if runtime is not None and hasattr(runtime, "shutdown"):
+            runtime.shutdown()
+
+    def close(self) -> None:
+        self.shutdown()
 
 
 #######################################################################################################

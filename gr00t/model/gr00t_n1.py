@@ -29,6 +29,7 @@ from .action_head.flow_matching_action_head import (
     FlowmatchingActionHeadConfig,
 )
 from .backbone import EagleBackbone
+from .va_split_types import Gr00tDenoiseState, Gr00tPrefixFeature
 
 BACKBONE_FEATURE_KEY = "backbone_features"
 ACTION_KEY = "action_pred"
@@ -178,6 +179,51 @@ class GR00T_N1_5(PreTrainedModel):
         action_head_outputs = self.action_head.get_action(backbone_outputs, action_inputs)
         self.validate_data(action_head_outputs, backbone_outputs, is_training=False)
         return action_head_outputs
+
+    @torch.no_grad()
+    def build_prefix_feature(self, inputs: dict) -> Gr00tPrefixFeature:
+        backbone_inputs, action_inputs = self.prepare_input(inputs)
+        backbone_outputs = self.backbone(backbone_inputs)
+        return self.action_head.build_prefix_feature(backbone_outputs, action_inputs)
+
+    @torch.no_grad()
+    def init_denoise_state(
+        self,
+        batch_size: int,
+        noise: torch.Tensor | None,
+        num_steps: int | None = None,
+    ) -> Gr00tDenoiseState:
+        return self.action_head.init_denoise_state(batch_size, noise, num_steps)
+
+    @torch.no_grad()
+    def denoise_one_batch(
+        self,
+        prefix_batch: Gr00tPrefixFeature,
+        denoise_batch: Gr00tDenoiseState,
+    ) -> torch.Tensor:
+        return self.action_head.denoise_one_batch(prefix_batch, denoise_batch)
+
+    @torch.no_grad()
+    def get_action_from_split(
+        self,
+        inputs: dict,
+        noise: torch.Tensor | None = None,
+        num_steps: int | None = None,
+    ) -> BatchFeature:
+        prefix = self.build_prefix_feature(inputs)
+        state = self.init_denoise_state(
+            int(prefix.backbone_features.shape[0]),
+            noise,
+            num_steps,
+        )
+        while int(state.step_idx.max().item()) < state.num_steps:
+            velocity = self.denoise_one_batch(prefix, state)
+            state.x_t = state.x_t + state.dt.view(-1, 1, 1) * velocity
+            state.step_idx = state.step_idx + 1
+        output = BatchFeature(data={ACTION_KEY: state.x_t})
+        backbone_outputs = prefix.to_batch_feature()
+        self.validate_data(output, backbone_outputs, is_training=False)
+        return output
 
     def prepare_input(self, inputs) -> Tuple[BatchFeature, BatchFeature]:
         self.validate_inputs(inputs)

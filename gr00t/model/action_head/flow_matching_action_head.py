@@ -23,6 +23,7 @@ from transformers import PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 
 from gr00t.model.action_head.action_encoder import SinusoidalPositionalEncoding, swish
+from gr00t.model.va_split_types import Gr00tDenoiseState, Gr00tPrefixFeature
 
 from .cross_attention_dit import DiT, SelfAttentionTransformer
 
@@ -403,6 +404,82 @@ class FlowmatchingActionHead(nn.Module):
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity
         return BatchFeature(data={"action_pred": actions})
+
+    @torch.no_grad()
+    def build_prefix_feature(
+        self,
+        backbone_output: BatchFeature,
+        action_input: BatchFeature,
+    ) -> Gr00tPrefixFeature:
+        backbone_output = self.process_backbone_output(backbone_output)
+        return Gr00tPrefixFeature(
+            backbone_features=backbone_output.backbone_features,
+            backbone_attention_mask=getattr(backbone_output, "backbone_attention_mask", None),
+            state_features=self.state_encoder(action_input.state, action_input.embodiment_id),
+            embodiment_id=action_input.embodiment_id,
+        )
+
+    @torch.no_grad()
+    def init_denoise_state(
+        self,
+        batch_size: int,
+        noise: torch.Tensor | None,
+        num_steps: int | None = None,
+    ) -> Gr00tDenoiseState:
+        if num_steps is None:
+            num_steps = int(self.num_inference_timesteps)
+        if num_steps <= 0:
+            raise ValueError("num_steps must be positive")
+        device = self.device
+        dtype = self.dtype
+        if noise is None:
+            noise = torch.randn(
+                size=(batch_size, self.config.action_horizon, self.config.action_dim),
+                dtype=dtype,
+                device=device,
+            )
+        else:
+            noise = noise.to(device=device, dtype=dtype)
+        return Gr00tDenoiseState(
+            x_t=noise,
+            step_idx=torch.zeros(batch_size, dtype=torch.int32, device=device),
+            num_steps=int(num_steps),
+            dt=torch.full((batch_size,), 1.0 / float(num_steps), dtype=dtype, device=device),
+        )
+
+    @torch.no_grad()
+    def denoise_one_batch(
+        self,
+        prefix_batch: Gr00tPrefixFeature,
+        denoise_batch: Gr00tDenoiseState,
+    ) -> torch.Tensor:
+        batch_size = int(denoise_batch.x_t.shape[0])
+        t_cont = denoise_batch.step_idx.to(
+            device=denoise_batch.x_t.device, dtype=torch.float32
+        )
+        t_cont = t_cont / float(denoise_batch.num_steps)
+        timesteps_tensor = (t_cont * self.num_timestep_buckets).long()
+
+        action_features = self.action_encoder(
+            denoise_batch.x_t,
+            timesteps_tensor,
+            prefix_batch.embodiment_id,
+        )
+        if self.config.add_pos_embed:
+            pos_ids = torch.arange(
+                action_features.shape[1], dtype=torch.long, device=denoise_batch.x_t.device
+            )
+            action_features = action_features + self.position_embedding(pos_ids).unsqueeze(0)
+
+        future_tokens = self.future_tokens.weight.unsqueeze(0).expand(batch_size, -1, -1)
+        sa_embs = torch.cat((prefix_batch.state_features, future_tokens, action_features), dim=1)
+        model_output = self.model(
+            hidden_states=sa_embs,
+            encoder_hidden_states=prefix_batch.backbone_features,
+            timestep=timesteps_tensor,
+        )
+        pred = self.action_decoder(model_output, prefix_batch.embodiment_id)
+        return pred[:, -self.action_horizon :]
 
     @property
     def device(self):

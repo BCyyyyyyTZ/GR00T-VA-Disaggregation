@@ -63,8 +63,7 @@ import tyro
 
 from gr00t.data.embodiment_tags import EMBODIMENT_TAG_MAPPING
 from gr00t.eval.robot import RobotInferenceClient, RobotInferenceServer
-from gr00t.experiment.data_config import load_data_config
-from gr00t.model.policy import Gr00tPolicy
+from gr00t.serving.batching import MonolithicBatchingPolicy
 
 
 @dataclass
@@ -121,6 +120,44 @@ class ArgsConfig:
     dit_dtype: Literal["fp16", "fp8"] = "fp8"
     """DiT model dtype (fp16, fp8). Only used when use_tensorrt is True."""
 
+    va_split: bool = False
+    """Run the PyTorch VLM-AE split runtime."""
+
+    monolithic_batch: bool = False
+    """Wrap the normal monolithic policy with serving-time FCFS batching."""
+
+    max_batch_size: int = 8
+    """Maximum batch size for monolithic FCFS batching."""
+
+    max_wait_ms: float = 1.0
+    """FCFS wait window for monolithic batching."""
+
+    va_split_max_ae_batch_size: int = 999
+    """Maximum AE step batch size for VA split mode."""
+
+    va_split_max_vlm_batch_size: int = 8
+    """Maximum VLM prefix batch size for VA split mode."""
+
+    va_split_max_vlm_wait_ms: float = 1.0
+    """VLM FCFS wait window for VA split mode."""
+
+    va_split_max_prefix_slots: int | None = None
+    """Maximum live prefix slots for VA split mode. Default derives from VLM batch size."""
+
+    result_timeout_s: float = 120.0
+    """Timeout for scheduler results."""
+
+    ae_sm_percent: int = 0
+    """CUDA MPS active thread percentage for AE worker. 0 clears the limit."""
+
+    vlm_sm_percent: int = 0
+    """CUDA MPS active thread percentage for VLM worker. 0 clears the limit."""
+
+    pytorch_compile_mode: (
+        Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] | None
+    ) = None
+    """Optional torch.compile mode for the PyTorch model path."""
+
 
 #####################################################################################
 
@@ -167,7 +204,76 @@ def _example_http_client_call(obs: dict, host: str, port: int, api_token: str):
         return {}
 
 
+def _validate_args(args: ArgsConfig) -> None:
+    if args.va_split and args.monolithic_batch:
+        raise ValueError("--va-split and --monolithic-batch are mutually exclusive")
+    if args.va_split and args.use_tensorrt:
+        raise ValueError("--va-split currently supports only the PyTorch GR00T path")
+    if args.max_batch_size <= 0:
+        raise ValueError("--max-batch-size must be positive")
+    if args.max_wait_ms < 0:
+        raise ValueError("--max-wait-ms must be non-negative")
+    if args.va_split_max_ae_batch_size <= 0:
+        raise ValueError("--va-split-max-ae-batch-size must be positive")
+    if args.va_split_max_vlm_batch_size <= 0:
+        raise ValueError("--va-split-max-vlm-batch-size must be positive")
+    if args.va_split_max_vlm_wait_ms < 0:
+        raise ValueError("--va-split-max-vlm-wait-ms must be non-negative")
+
+
+def _maybe_wrap_policy_for_batching(policy, args: ArgsConfig):
+    if not args.monolithic_batch:
+        return policy
+    return MonolithicBatchingPolicy(
+        policy,
+        max_batch_size=args.max_batch_size,
+        max_wait_ms=args.max_wait_ms,
+        result_timeout_s=args.result_timeout_s,
+    )
+
+
+def _create_policy(args: ArgsConfig):
+    from gr00t.experiment.data_config import load_data_config
+    from gr00t.model.policy import Gr00tPolicy
+
+    data_config = load_data_config(args.data_config)
+    modality_config = data_config.modality_config()
+    modality_transform = data_config.transform()
+
+    policy = Gr00tPolicy(
+        model_path=args.model_path,
+        modality_config=modality_config,
+        modality_transform=modality_transform,
+        embodiment_tag=args.embodiment_tag,
+        denoising_steps=args.denoising_steps,
+        use_va_split=args.va_split,
+        va_split_max_ae_batch_size=args.va_split_max_ae_batch_size,
+        va_split_max_vlm_batch_size=args.va_split_max_vlm_batch_size,
+        va_split_max_vlm_wait_ms=args.va_split_max_vlm_wait_ms,
+        va_split_max_prefix_slots=args.va_split_max_prefix_slots,
+        va_split_result_timeout_s=args.result_timeout_s,
+        ae_sm_percent=args.ae_sm_percent,
+        vlm_sm_percent=args.vlm_sm_percent,
+        pytorch_compile_mode=args.pytorch_compile_mode,
+    )
+
+    if args.use_tensorrt:
+        print(f"Setting up TensorRT engines from: {args.trt_engine_path}")
+        print(f"  ViT dtype: {args.vit_dtype}")
+        print(f"  LLM dtype: {args.llm_dtype}")
+        print(f"  DiT dtype: {args.dit_dtype}")
+        from deployment_scripts.trt_model_forward import setup_tensorrt_engines
+
+        setup_tensorrt_engines(
+            policy, args.trt_engine_path, args.vit_dtype, args.llm_dtype, args.dit_dtype
+        )
+        print("TensorRT engines loaded successfully!")
+
+    return _maybe_wrap_policy_for_batching(policy, args)
+
+
 def main(args: ArgsConfig):
+    _validate_args(args)
     if args.server:
         # Create a policy
         # The `Gr00tPolicy` class is being used to create a policy object that encapsulates
@@ -180,30 +286,7 @@ def main(args: ArgsConfig):
         # if a new data config is specified, this expect user to
         # construct your own modality config and transform
         # see gr00t/utils/data.py for more details
-        data_config = load_data_config(args.data_config)
-        modality_config = data_config.modality_config()
-        modality_transform = data_config.transform()
-
-        policy = Gr00tPolicy(
-            model_path=args.model_path,
-            modality_config=modality_config,
-            modality_transform=modality_transform,
-            embodiment_tag=args.embodiment_tag,
-            denoising_steps=args.denoising_steps,
-        )
-
-        # Setup TensorRT if requested
-        if args.use_tensorrt:
-            print(f"Setting up TensorRT engines from: {args.trt_engine_path}")
-            print(f"  ViT dtype: {args.vit_dtype}")
-            print(f"  LLM dtype: {args.llm_dtype}")
-            print(f"  DiT dtype: {args.dit_dtype}")
-            from deployment_scripts.trt_model_forward import setup_tensorrt_engines
-
-            setup_tensorrt_engines(
-                policy, args.trt_engine_path, args.vit_dtype, args.llm_dtype, args.dit_dtype
-            )
-            print("TensorRT engines loaded successfully!")
+        policy = _create_policy(args)
 
         # Start the server
         if args.http_server:

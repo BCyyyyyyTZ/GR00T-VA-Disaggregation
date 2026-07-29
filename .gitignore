@@ -37,7 +37,10 @@ pip-wheel-metadata/
 .python-version
 .idea
 .venv/
+.venv-*/
+venv/
 .vscode/
+logs/
 /*.iml
 pyrightconfig.json
 .ruff_cache/
