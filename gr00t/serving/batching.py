@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import copy
+import inspect
 import queue
 import threading
 import time
@@ -12,16 +14,21 @@ from typing import Any
 import numpy as np
 import torch
 
-from gr00t.model.policy import BasePolicy
+try:
+    from gr00t.policy.policy import BasePolicy
+except ImportError:  # pragma: no cover - compatibility with N1.5-only trees
+    from gr00t.model.policy import BasePolicy
 
 
 @dataclass
 class _BatchingRequest:
     request_id: str
     observation: dict[str, Any]
+    options: dict[str, Any] | None
+    batched_observation: bool
     enqueue_ns: int
     event: threading.Event = field(default_factory=threading.Event)
-    result: dict[str, Any] | None = None
+    result: Any | None = None
     timing: dict[str, float] | None = None
     error: BaseException | None = None
 
@@ -41,7 +48,12 @@ class MonolithicBatchingPolicy(BasePolicy):
             raise ValueError("max_batch_size must be positive")
         if max_wait_ms < 0:
             raise ValueError("max_wait_ms must be non-negative")
+        try:
+            super().__init__(strict=getattr(policy, "strict", False))
+        except TypeError:  # N1.5 BasePolicy has no __init__.
+            pass
         self._policy = policy
+        self._policy_accepts_options = _callable_accepts_options(policy.get_action)
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
         self._result_timeout_s = result_timeout_s
@@ -52,12 +64,33 @@ class MonolithicBatchingPolicy(BasePolicy):
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
-    def get_action(self, observations: dict[str, Any]) -> dict[str, Any]:
+    def check_observation(self, observation: dict[str, Any]) -> None:
+        if hasattr(self._policy, "check_observation"):
+            self._policy.check_observation(observation)
+
+    def check_action(self, action: dict[str, Any]) -> None:
+        if hasattr(self._policy, "check_action"):
+            self._policy.check_action(action)
+
+    def _get_action(
+        self,
+        observation: dict[str, Any],
+        options: dict[str, Any] | None = None,
+    ) -> Any:
+        return self.get_action(observation, options)
+
+    def get_action(
+        self,
+        observations: dict[str, Any],
+        options: dict[str, Any] | None = None,
+    ) -> Any:
         if self._closed:
             raise RuntimeError("Monolithic batching policy is shut down")
         request = _BatchingRequest(
             request_id=str(uuid.uuid4()),
             observation=observations,
+            options=options,
+            batched_observation=_observation_is_batched(observations),
             enqueue_ns=time.monotonic_ns(),
         )
         self._queue.put(request)
@@ -74,6 +107,11 @@ class MonolithicBatchingPolicy(BasePolicy):
 
     def get_last_policy_timing(self) -> dict[str, float]:
         return dict(getattr(self._last_policy_timing, "value", {}))
+
+    def reset(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        if hasattr(self._policy, "reset"):
+            return self._policy.reset(options)
+        return {}
 
     def shutdown(self) -> None:
         if self._closed:
@@ -102,7 +140,7 @@ class MonolithicBatchingPolicy(BasePolicy):
 
     def _collect_fcfs_batch(self, head: _BatchingRequest) -> list[_BatchingRequest]:
         batch = [head]
-        compatibility_key = _observation_compatibility_key(head.observation)
+        compatibility_key = _request_compatibility_key(head)
         deadline_ns = time.monotonic_ns() + int(self._max_wait_ms * 1_000_000)
         while len(batch) < self._max_batch_size:
             try:
@@ -114,7 +152,7 @@ class MonolithicBatchingPolicy(BasePolicy):
                 break
             if not isinstance(candidate, _BatchingRequest):
                 continue
-            if _observation_compatibility_key(candidate.observation) != compatibility_key:
+            if _request_compatibility_key(candidate) != compatibility_key:
                 self._backlog.appendleft(candidate)
                 break
             batch.append(candidate)
@@ -123,11 +161,20 @@ class MonolithicBatchingPolicy(BasePolicy):
     def _process_batch(self, batch: list[_BatchingRequest]) -> None:
         start_ns = time.monotonic_ns()
         try:
-            batched_observation = _stack_observations([request.observation for request in batch])
+            batched_observation = _stack_observations(
+                [request.observation for request in batch],
+                already_batched=batch[0].batched_observation,
+            )
+            batched_options = _stack_request_options(batch)
             forward_start_ns = time.monotonic_ns()
-            batched_result = self._policy.get_action(batched_observation)
+            batched_result = _call_policy_get_action(
+                self._policy,
+                batched_observation,
+                batched_options,
+                accepts_options=self._policy_accepts_options,
+            )
             forward_ms = (time.monotonic_ns() - forward_start_ns) / 1_000_000
-            row_results = _split_batched_result(batched_result, len(batch))
+            row_results = _split_batched_result(batched_result, batch)
             for request, result in zip(batch, row_results, strict=True):
                 request.result = result
                 request.timing = {
@@ -164,55 +211,198 @@ class _ShutdownBatcher:
     pass
 
 
-def _stack_observations(observations: list[dict[str, Any]]) -> dict[str, Any]:
-    return _cat_tree(observations)
+def _stack_observations(
+    observations: list[dict[str, Any]],
+    *,
+    already_batched: bool,
+) -> dict[str, Any]:
+    return _cat_tree(observations, already_batched=already_batched)
 
 
-def _cat_tree(values: list[Any]) -> Any:
+def _cat_tree(values: list[Any], *, already_batched: bool) -> Any:
     first = values[0]
     if isinstance(first, dict):
-        return {key: _cat_tree([value[key] for value in values]) for key in first}
+        return {
+            key: _cat_tree([value[key] for value in values], already_batched=already_batched)
+            for key in first
+        }
     if torch.is_tensor(first):
-        return torch.stack(values, dim=0)
+        return torch.cat(values, dim=0) if already_batched else torch.stack(values, dim=0)
     if isinstance(first, np.ndarray):
-        return np.stack(values, axis=0)
+        return np.concatenate(values, axis=0) if already_batched else np.stack(values, axis=0)
     if isinstance(first, tuple):
-        return tuple(_cat_tree([value[index] for value in values]) for index in range(len(first)))
+        if already_batched:
+            merged = []
+            for value in values:
+                merged.extend(value)
+            return tuple(copy.deepcopy(merged))
+        return tuple(copy.deepcopy(value) for value in values)
     if isinstance(first, list):
-        if not first or not isinstance(first[0], (dict, list, tuple)) and not torch.is_tensor(first[0]):
-            return np.stack([np.asarray(value) for value in values], axis=0)
-        return [_cat_tree([value[index] for value in values]) for index in range(len(first))]
+        if already_batched:
+            merged = []
+            for value in values:
+                merged.extend(copy.deepcopy(value))
+            return merged
+        return [copy.deepcopy(value) for value in values]
     return first
 
 
-def _split_batched_result(result: dict[str, Any], batch_size: int) -> list[dict[str, Any]]:
+def _split_batched_result(result: Any, batch: list[_BatchingRequest]) -> list[Any]:
+    batch_size = len(batch)
+    if isinstance(result, tuple) and len(result) == 2:
+        action, info = result
+        row_actions = _split_batched_action(action, batch)
+        row_infos = _split_batched_info(info, batch)
+        return [(row_actions[row], row_infos[row]) for row in range(batch_size)]
+    return _split_batched_action(result, batch)
+
+
+def _split_batched_action(result: Any, batch: list[_BatchingRequest]) -> list[dict[str, Any]]:
+    batch_size = len(batch)
     rows = [dict() for _ in range(batch_size)]
+    if not isinstance(result, dict):
+        return [result for _ in range(batch_size)]
     for key, value in result.items():
         if torch.is_tensor(value) and value.ndim > 0 and int(value.shape[0]) == batch_size:
             for row in range(batch_size):
-                rows[row][key] = value[row]
+                rows[row][key] = value[row : row + 1] if batch[row].batched_observation else value[row]
         elif isinstance(value, np.ndarray) and value.ndim > 0 and int(value.shape[0]) == batch_size:
             for row in range(batch_size):
-                rows[row][key] = value[row]
+                rows[row][key] = value[row : row + 1] if batch[row].batched_observation else value[row]
         else:
             for row in range(batch_size):
                 rows[row][key] = value
     return rows
 
 
+def _split_batched_info(info: Any, batch: list[_BatchingRequest]) -> list[Any]:
+    batch_size = len(batch)
+    if isinstance(info, dict):
+        rows = [dict() for _ in range(batch_size)]
+        for key, value in info.items():
+            if torch.is_tensor(value) and value.ndim > 0 and int(value.shape[0]) == batch_size:
+                for row in range(batch_size):
+                    rows[row][key] = value[row : row + 1] if batch[row].batched_observation else value[row]
+            elif isinstance(value, np.ndarray) and value.ndim > 0 and int(value.shape[0]) == batch_size:
+                for row in range(batch_size):
+                    rows[row][key] = value[row : row + 1] if batch[row].batched_observation else value[row]
+            else:
+                for row in range(batch_size):
+                    rows[row][key] = value
+        return rows
+    return [info for _ in range(batch_size)]
+
+
 def _observation_compatibility_key(observation: dict[str, Any]):
-    return _tree_compatibility_key(observation)
+    return _tree_compatibility_key(observation, include_scalar_values=False)
 
 
-def _tree_compatibility_key(value: Any):
+def _request_compatibility_key(request: _BatchingRequest):
+    return (
+        request.batched_observation,
+        _observation_compatibility_key(request.observation),
+        _options_compatibility_key(request.options),
+    )
+
+
+def _tree_compatibility_key(value: Any, *, include_scalar_values: bool = True):
     if isinstance(value, dict):
-        return tuple((key, _tree_compatibility_key(value[key])) for key in sorted(value))
+        return tuple(
+            (key, _tree_compatibility_key(value[key], include_scalar_values=include_scalar_values))
+            for key in sorted(value)
+        )
     if torch.is_tensor(value):
         return ("tensor", tuple(value.shape), str(value.dtype))
     if isinstance(value, np.ndarray):
         return ("ndarray", tuple(value.shape), str(value.dtype))
     if isinstance(value, tuple):
-        return tuple(_tree_compatibility_key(item) for item in value)
+        return (
+            "tuple",
+            len(value),
+            tuple(
+                _tree_compatibility_key(item, include_scalar_values=include_scalar_values)
+                for item in value
+            ),
+        )
     if isinstance(value, list):
-        return tuple(_tree_compatibility_key(item) for item in value)
-    return (type(value).__name__, repr(value))
+        return (
+            "list",
+            len(value),
+            tuple(
+                _tree_compatibility_key(item, include_scalar_values=include_scalar_values)
+                for item in value
+            ),
+        )
+    if include_scalar_values:
+        return (type(value).__name__, repr(value))
+    return (type(value).__name__,)
+
+
+def _options_compatibility_key(options: dict[str, Any] | None):
+    if not options:
+        return ()
+    return _tree_compatibility_key(options, include_scalar_values=True)
+
+
+def _stack_request_options(batch: list[_BatchingRequest]) -> dict[str, Any] | None:
+    options_list = [request.options or {} for request in batch]
+    if not any(options_list):
+        return None
+    first_keys = set(options_list[0])
+    if any(set(options) != first_keys for options in options_list):
+        raise ValueError("Cannot batch requests with different option keys")
+    return {
+        key: _cat_tree(
+            [options[key] for options in options_list],
+            already_batched=batch[0].batched_observation,
+        )
+        for key in sorted(first_keys)
+    }
+
+
+def _callable_accepts_options(fn) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    for parameter in parameters:
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD or parameter.name == "options":
+            return True
+    return False
+
+
+def _call_policy_get_action(
+    policy: BasePolicy,
+    observation: dict[str, Any],
+    options: dict[str, Any] | None,
+    *,
+    accepts_options: bool,
+) -> Any:
+    if accepts_options:
+        return policy.get_action(observation, options)
+    if options:
+        raise ValueError("Batched policy options were provided, but the wrapped policy does not accept options")
+    return policy.get_action(observation)
+
+
+def _observation_is_batched(observation: dict[str, Any]) -> bool:
+    for path, value in _iter_named_leaves(observation):
+        if not (torch.is_tensor(value) or isinstance(value, np.ndarray)):
+            continue
+        leaf_path = ".".join(path)
+        if "state" in leaf_path:
+            return value.ndim >= 3
+        if "video" in leaf_path:
+            return value.ndim >= 5
+    return True
+
+
+def _iter_named_leaves(value: Any, path: tuple[str, ...] = ()):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _iter_named_leaves(child, (*path, str(key)))
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            yield from _iter_named_leaves(child, (*path, str(index)))
+    else:
+        yield path, value

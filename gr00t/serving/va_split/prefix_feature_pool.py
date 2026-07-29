@@ -15,6 +15,8 @@ class PrefixFeatureLanePool:
         self._backbone_features: torch.Tensor | None = None
         self._backbone_attention_mask: torch.Tensor | None = None
         self._has_backbone_attention_mask: bool | None = None
+        self._image_mask: torch.Tensor | None = None
+        self._has_image_mask: bool | None = None
         self._state_features: torch.Tensor | None = None
         self._embodiment_id: torch.Tensor | None = None
 
@@ -25,6 +27,8 @@ class PrefixFeatureLanePool:
             _validate_single_row_tensor(
                 feature.backbone_attention_mask, name="backbone_attention_mask"
             )
+        if feature.image_mask is not None:
+            _validate_single_row_tensor(feature.image_mask, name="image_mask")
         _validate_single_row_tensor(feature.state_features, name="state_features")
         _validate_single_row_tensor(feature.embodiment_id, name="embodiment_id")
         self._ensure_initialized(feature)
@@ -41,6 +45,10 @@ class PrefixFeatureLanePool:
             self._backbone_attention_mask.narrow(0, lane_id, 1).copy_(
                 feature.backbone_attention_mask, non_blocking=True
             )
+        if self._has_image_mask:
+            assert self._image_mask is not None
+            assert feature.image_mask is not None
+            self._image_mask.narrow(0, lane_id, 1).copy_(feature.image_mask, non_blocking=True)
         self._state_features.narrow(0, lane_id, 1).copy_(feature.state_features, non_blocking=True)
         self._embodiment_id.narrow(0, lane_id, 1).copy_(feature.embodiment_id, non_blocking=True)
 
@@ -48,6 +56,8 @@ class PrefixFeatureLanePool:
         self._backbone_features = None
         self._backbone_attention_mask = None
         self._has_backbone_attention_mask = None
+        self._image_mask = None
+        self._has_image_mask = None
         self._state_features = None
         self._embodiment_id = None
 
@@ -70,6 +80,17 @@ class PrefixFeatureLanePool:
                     self._backbone_attention_mask,
                     feature.backbone_attention_mask,
                     name="backbone_attention_mask",
+                )
+            has_image_mask = feature.image_mask is not None
+            if self._has_image_mask != has_image_mask:
+                return False
+            if has_image_mask:
+                assert self._image_mask is not None
+                assert feature.image_mask is not None
+                _validate_tensor_compatible(
+                    self._image_mask,
+                    feature.image_mask,
+                    name="image_mask",
                 )
             assert self._state_features is not None
             assert self._embodiment_id is not None
@@ -101,6 +122,10 @@ class PrefixFeatureLanePool:
             self._backbone_attention_mask.narrow(0, dst_lane, 1).copy_(
                 self._backbone_attention_mask.narrow(0, src_lane, 1), non_blocking=True
             )
+        if self._image_mask is not None:
+            self._image_mask.narrow(0, dst_lane, 1).copy_(
+                self._image_mask.narrow(0, src_lane, 1), non_blocking=True
+            )
         self._state_features.narrow(0, dst_lane, 1).copy_(
             self._state_features.narrow(0, src_lane, 1), non_blocking=True
         )
@@ -124,6 +149,11 @@ class PrefixFeatureLanePool:
             ),
             state_features=self._state_features.narrow(0, 0, batch_size),
             embodiment_id=self._embodiment_id.narrow(0, 0, batch_size),
+            image_mask=(
+                self._image_mask.narrow(0, 0, batch_size)
+                if self._image_mask is not None
+                else None
+            ),
         )
 
     def _ensure_initialized(self, feature: Gr00tPrefixFeature) -> None:
@@ -142,6 +172,19 @@ class PrefixFeatureLanePool:
                 feature.backbone_attention_mask,
                 self.max_lanes,
                 "backbone_attention_mask",
+            )
+        has_image_mask = feature.image_mask is not None
+        if self._has_image_mask is None:
+            self._has_image_mask = has_image_mask
+        elif self._has_image_mask != has_image_mask:
+            raise ValueError("Cannot mix prefix features with and without image_mask")
+        if has_image_mask:
+            assert feature.image_mask is not None
+            self._image_mask = _ensure_pool_tensor(
+                self._image_mask,
+                feature.image_mask,
+                self.max_lanes,
+                "image_mask",
             )
         self._state_features = _ensure_pool_tensor(
             self._state_features, feature.state_features, self.max_lanes, "state_features"

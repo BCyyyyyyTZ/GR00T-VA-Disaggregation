@@ -7,10 +7,11 @@ cd "${REPO_ROOT}"
 
 GPU_ID="${GPU_ID:-0}"
 PORT="${PORT:-5555}"
-# Local checkout next to the repo (…/models/GR00T-N1.5-3B); override with MODEL_PATH=…
-MODEL_PATH="${MODEL_PATH:-${REPO_ROOT}/../models/GR00T-N1.5-3B}"
-DATA_CONFIG="${DATA_CONFIG:-fourier_gr1_arms_waist}"
-EMBODIMENT_TAG="${EMBODIMENT_TAG:-gr1}"
+# Local N1.7 checkpoint; override with MODEL_PATH=...
+MODEL_PATH="${MODEL_PATH:-/data1/miliang/models/GR00T-N1.7-3B}"
+DATA_CONFIG="${DATA_CONFIG:-checkpoint_processor}"
+EMBODIMENT_TAG="${EMBODIMENT_TAG:-real_g1_relative_eef_relative_joints}"
+DEVICE="${DEVICE:-cuda}"
 RUN_MODE="${RUN_MODE:-profile}"
 # ours: split-mps
 # baseline: monolithic-batch
@@ -156,6 +157,7 @@ fi
   echo "GPU_ID=${GPU_ID}"
   echo "GPU_UUID=${GPU_UUID}"
   echo "GPU_NAME=${GPU_NAME}"
+  echo "DEVICE=${DEVICE}"
   echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
   echo "CUDA_MPS_PIPE_DIRECTORY=${CUDA_MPS_PIPE_DIRECTORY:-}"
   echo "CUDA_MPS_LOG_DIRECTORY=${CUDA_MPS_LOG_DIRECTORY:-}"
@@ -172,12 +174,11 @@ fi
 
 if [[ "${RUN_MODE}" == "server" ]]; then
   server_cmd=(
-    "${PYTHON_BIN}" scripts/inference_service.py
-    --server
+    "${PYTHON_BIN}" -m gr00t.eval.run_gr00t_server
     --port "${PORT}"
     --model-path "${MODEL_PATH}"
-    --data-config "${DATA_CONFIG}"
     --embodiment-tag "${EMBODIMENT_TAG}"
+    --device "${DEVICE}"
     --denoising-steps "${DENOISING_STEPS}"
     --result-timeout-s "${TIMEOUT_S}"
   )
@@ -198,7 +199,7 @@ if [[ "${RUN_MODE}" == "server" ]]; then
       ;;
   esac
   append_pytorch_compile_mode_arg server_cmd
-  "${server_cmd[@]}" "$@" 2>&1 | tee "${RUN_LOG_DIR}/inference_service.log"
+  "${server_cmd[@]}" "$@" 2>&1 | tee "${RUN_LOG_DIR}/run_gr00t_server.log"
 else
   json_output="${RUN_LOG_DIR}/profile.json"
   profile_cmd=(
@@ -206,6 +207,7 @@ else
     --model-path "${MODEL_PATH}"
     --data-config "${DATA_CONFIG}"
     --embodiment-tag "${EMBODIMENT_TAG}"
+    --device "${DEVICE}"
     --mode "${PROFILE_MODE}"
     --num-requests "${NUM_REQUESTS}"
     --request-rate-hz "${REQUEST_RATE_HZ}"

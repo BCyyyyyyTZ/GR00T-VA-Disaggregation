@@ -10,31 +10,27 @@ from transformers.feature_extraction_utils import BatchFeature
 class Gr00tPrefixFeature:
     """Reusable GR00T VLM/action-prefix data for split inference."""
 
-    __slots__ = (
-        "backbone_features",
-        "backbone_attention_mask",
-        "state_features",
-        "embodiment_id",
-        "__weakref__",
-    )
+    __slots__ = ("__dict__", "__weakref__")
 
     backbone_features: torch.Tensor
     backbone_attention_mask: torch.Tensor | None
     state_features: torch.Tensor
     embodiment_id: torch.Tensor
+    image_mask: torch.Tensor | None = None
 
     def to_batch_feature(self) -> BatchFeature:
-        return BatchFeature(
-            data={
-                "backbone_features": self.backbone_features,
-                "backbone_attention_mask": self.backbone_attention_mask,
-            }
-        )
+        data = {
+            "backbone_features": self.backbone_features,
+            "backbone_attention_mask": self.backbone_attention_mask,
+        }
+        if self.image_mask is not None:
+            data["image_mask"] = self.image_mask
+        return BatchFeature(data=data)
 
 
 @dataclass
 class Gr00tDenoiseState:
-    __slots__ = ("x_t", "step_idx", "num_steps", "dt", "__weakref__")
+    __slots__ = ("__dict__", "__weakref__")
 
     x_t: torch.Tensor
     step_idx: torch.Tensor

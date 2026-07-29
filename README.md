@@ -1,418 +1,614 @@
 <div align="center">
 
+  <img src="media/header_compress.png" width="800" alt="NVIDIA Isaac GR00T N1.7 Header">
 
-  <img src="media/header_compress.png" width="800" alt="NVIDIA Isaac GR00T N1.5 Header">
-  
   <!-- --- -->
-  
+
   <p style="font-size: 1.2em;">
-    <a href="https://developer.nvidia.com/isaac/gr00t"><strong>Website</strong></a> | 
-    <a href="https://huggingface.co/nvidia/GR00T-N1.5-3B"><strong>Model</strong></a> |
-    <a href="https://huggingface.co/datasets/nvidia/PhysicalAI-Robotics-GR00T-X-Embodiment-Sim"><strong>Dataset</strong></a> |
+    <a href="https://developer.nvidia.com/isaac/gr00t"><strong>Website</strong></a> |
+    <a href="https://huggingface.co/collections/nvidia/gr00t-n17"><strong>Model</strong></a> |
+    <a href="https://huggingface.co/collections/nvidia/physical-ai"><strong>Datasets (Physical AI)</strong></a> |
     <a href="https://arxiv.org/abs/2503.14734"><strong>Paper</strong></a> |
-    <a href="reference_architecture/reference_architecture.md"><strong>Reference Architecture</strong></a>
+    <a href="https://developer.nvidia.com/isaac"><strong>NVIDIA Isaac</strong></a> |
+    <a href="FAQ.md"><strong>FAQ</strong></a>
   </p>
 </div>
 
-[![CI](https://github.com/NVIDIA/Isaac-GR00T/actions/workflows/main.yml/badge.svg)](https://github.com/NVIDIA/Isaac-GR00T/actions/workflows/main.yml)
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
-[![Imports: isort](https://img.shields.io/badge/%20imports-isort-%231674b1?style=flat&labelColor=ef8336)](https://pycqa.github.io/isort/)
-[![GitHub star chart](https://img.shields.io/github/stars/NVIDIA/Isaac-GR00T?style=flat-square)](https://star-history.com/#NVIDIA/Isaac-GR00T)
-[![Open Issues](https://img.shields.io/github/issues-raw/NVIDIA/Isaac-GR00T?style=flat-square)](https://github.com/NVIDIA/Isaac-GR00T/issues)
+## Table of Contents
+
+- [NVIDIA Isaac GR00T](#nvidia-isaac-gr00t)
+- [What's New in GR00T N1.7](#whats-new-in-gr00t-n17)
+- [Installation](#installation)
+- [LeRobot Integration](#lerobot-integration)
+- [Model Checkpoints & Embodiment Tags](#model-checkpoints--embodiment-tags)
+- [Data Format](#data-format)
+- [Inference](#inference)
+- [Fine-tuning](#fine-tuning)
+- [Evaluation](#evaluation)
+- [Contributions](#contributions)
+- [License](#license)
+- [Citation](#citation)
+
+---
 
 ## NVIDIA Isaac GR00T
 
-<div align="center">
-<img src="media/robot-demo.gif" width="800" alt="NVIDIA Isaac GR00T N1.5 Header">
-</div>
+<table style="width:100%; table-layout:fixed;">
+  <tr>
+    <td style="width:33.33%; text-align:center;">
+      <img src="media/unitree_g1.gif" style="max-width:100%; height:auto;">
+    </td>
+    <td style="width:33.33%; text-align:center;">
+      <img src="media/agibot_g1.gif" style="max-width:100%; height:auto;">
+    </td>
+    <td style="width:33.33%; text-align:center;">
+      <img src="media/yam.gif" style="max-width:100%; height:auto;">
+    </td>
+  </tr>
+</table>
 
-<div>
+> We just released GR00T N1.7 General Availability, the latest version of GR00T N1 with a new VLM backbone (Cosmos-Reason2-2B / Qwen3-VL) and improved performance.
 
----
-> We now provide **finetuning scripts** and release **HuggingFace checkpoints**, along with results on **widely used academic simulation benchmarks**, making it easier to compare with prior work, ensure reproducibility, and build on a shared foundation for future research.
+> **This is a General Availability (GA) release.** You are welcome to download the model, explore the codebase, and build on the stack, with full support and stability guarantees.
 >
-> For more, please refer to the [benchmark results folder](./examples).
----
+> **What's available:**
+> - Pre-trained GR00T N1.7 model weights and reference code
+> - Fine-tuning and inference with custom robot data or demonstrations
+> - Experimentation, prototyping, and research use cases
+> - Production deployment with commercial support
+> - Complete benchmarks and a fully validated, stable feature set
+> - Pull request contributions
+>
+> We welcome feedback - please feel free to raise issues and pull requests in this repository.
 
-</div>
+> Previous releases: [N1.6](https://github.com/NVIDIA/Isaac-GR00T/tree/n1d6) | [N1.5](https://github.com/NVIDIA/Isaac-GR00T/tree/n1d5)
 
-> We just released GR00T N1.5, an updated version of GR00T N1 with improved performance and new features. Check out the release blog post (https://research.nvidia.com/labs/gear/gr00t-n1_5/) for more details.
+NVIDIA Isaac GR00T N1.7 is an open vision-language-action (VLA) model for generalized humanoid robot skills. This cross-embodiment model takes multimodal input, including language and images, to perform manipulation tasks in diverse environments.
 
-> To use the older version, N1, please checkout the [n1-release](https://github.com/NVIDIA/Isaac-GR00T/tree/n1-release) release branch.
+GR00T N1.7 is trained on a diverse mixture of robot data including bimanual, semi-humanoid and an expansive humanoid dataset. It is adaptable through post-training for specific embodiments, tasks and environments.
 
-NVIDIA Isaac GR00T N1.5 is an open foundation model for generalized humanoid robot reasoning and skills. This cross-embodiment model takes multimodal input, including language and images, to perform manipulation tasks in diverse environments.
+GR00T N1.7 is fully commercially licensable under Apache 2.0. It delivers comparable performance to N1.6, with improved generalization and language-following capabilities driven by the inclusion of 20K hours of EgoScale human video data in pretraining.
 
-GR00T N1.5 is trained on an expansive humanoid dataset, consisting of real captured data, synthetic data generated using the components of NVIDIA Isaac GR00T Blueprint ([examples of neural-generated trajectories](./media/videos)), and internet-scale video data. It is adaptable through post-training for specific embodiments, tasks and environments.
-
-<div align="center">
-<img src="media/real-data.gif" height="150" alt="real-robot-data">
-<img src="media/sim-data.gif" height="150" alt="sim-robot-data">
-</div>
-
-The neural network architecture of GR00T N1.5 is a combination of vision-language foundation model and diffusion transformer head that denoises continuous actions. Here is a schematic diagram of the architecture:
+The neural network architecture of GR00T N1.7 is a combination of vision-language foundation model and diffusion transformer head that denoises continuous actions. Here is a schematic diagram of the architecture:
 
 <div align="center">
 <img src="media/model-architecture.png" width="800" alt="model-architecture">
 </div>
 
-Here is the general procedure to use GR00T N1.5:
+### Workflow Overview
 
-1. Assume the user has already collected a dataset of robot demonstrations in the form of (video, state, action) triplets. 
-2. The user will first convert the demonstration data into the LeRobot compatible data schema (more info in [`getting_started/LeRobot_compatible_data_schema.md`](getting_started/LeRobot_compatible_data_schema.md)), which is compatible with the upstream [Huggingface LeRobot](https://github.com/huggingface/lerobot).
-3. Our repo provides examples of different configurations for training with different robot embodiments.
-4. Our repo provides convenient scripts for finetuning the pre-trained GR00T N1.5 model on user's data, and running inference.
-5. The user will connect the `Gr00tPolicy` to the robot controller to execute actions on their target hardware.
+1. **Prepare data** — Collect robot demonstrations (video, state, action) and convert them to the [GR00T LeRobot format](#data-format). Demo datasets are included for quick testing.
+2. **Run inference** — Try zero-shot inference with the base model on [pretrain embodiments](#embodiment-tags), or use a [finetuned checkpoint](#checkpoints) for benchmark tasks.
+3. **Fine-tune** — Adapt the model to your robot using [`launch_finetune.py`](#fine-tuning) with your own data and modality config.
+4. **Evaluate** — Validate with [open-loop evaluation](#open-loop-evaluation), then test in [simulation benchmarks](#benchmark-examples) or on real hardware via the [Policy API](getting_started/policy.md).
+5. **Deploy** — Connect `Gr00tPolicy` to your robot controller, optionally accelerated with [TensorRT](scripts/deployment/README.md).
 
-## What's New in GR00T N1.5
+## What's New in GR00T N1.7
 
-GR00T N1.5 represents a significant upgrade over GR00T N1, with improvements in both model architecture and data leading to better performance in many aspects.
+GR00T N1.7 builds on N1.6 with a new VLM backbone and code-level improvements.
 
-### Model and Data Improvements
+1. **Relative EEF Action Space** — N1.7 adopts a relative end-effector action space shared across robot and human embodiments. Representing actions as deltas from the current pose (rather than absolute targets) improves generalization and is a key factor in the model's cross-embodiment performance. See [`getting_started/finetune_new_embodiment.md`](getting_started/finetune_new_embodiment.md) for guidance on configuring relative EEF for your own robot.
 
-- **Frozen VLM**: The vision-language model remains frozen during both pretraining and finetuning, preserving language understanding and improving generalization
-- **Enhanced VLM Grounding**: Updated to Eagle 2.5 with improved grounding capabilities and physical understanding, achieving 40.4 IoU on GR-1 grounding tasks (vs 35.5 for Qwen2.5VL).
-- **Simplified Adapter**: Streamlined MLP connection between vision encoder and LLM with added layer normalization.
-- **FLARE Integration**: Added Future Latent Representation Alignment ([FLARE](https://research.nvidia.com/labs/gear/flare)) objective alongside flow matching loss, enabling effective learning from human ego videos
-- **DreamGen Integration**: Incorporated synthetic neural trajectories generated via [DreamGen](https://research.nvidia.com/labs/gear/dreamgen) to enable generalization to novel behaviors and tasks beyond teleoperation data
+2. **Human Video Pretraining** — N1.7 is pretrained on 20K hours of EgoScale human video data alongside diverse robot demonstrations. Because the relative EEF action representation is consistent across both human and robot data, the model can transfer manipulation priors learned from human video directly to robot control.
 
-### Performance Improvements
+### Key Changes from N1.6
 
-- **Language Following**: Significantly improved language command following versus N1 - 93.3% vs 46.6% on GR-1 manipulation tasks.
-- **Data Efficiency**: Better performance in low-data regimes (0-shot and few-shot scenarios)
-- **Better Novel Object Generalization**
-- **New Embodiment Heads**: Added support for single arm robots with end-effector (EEF) control space via `EmbodimentTag.OXE_DROID` head, and humanoid robots with grippers via `EmbodimentTag.AGIBOT_GENIE1` head, expanding beyond joint space control to enable broader robot compatibility
+Compared with N1.6, N1.7 updates the model stack, training data interface,
+evaluation coverage, deployment flow, fine-tuning workflow, and runtime behavior.
 
-These improvements make GR00T N1.5 particularly effective for applications requiring strong language understanding, few-shot adaptation, and generalization to novel objects and environments.
-See our GR00T N1.5 [tech blog](https://research.nvidia.com/labs/gear/gr00t-n1_5) for more details on the model and experimental results.
+- **New VLM backbone:** Cosmos-Reason2-2B (Qwen3-VL architecture), replacing the Eagle backbone used in N1.6. Supports flexible resolution and encodes images in their native aspect ratio without padding.
+- **Updated model interface:** N1.7 moves to the `gr00t_n1d7` model package, expands the state/action dimensions, and increases the model action horizon.
+- **More flexible dataset handling:** Fine-tuning can use multiple dataset paths with mixture weighting, making multi-dataset training easier to configure.
+- **Broader benchmark coverage:** N1.7 refreshes and expands documented results across RoboCasa, RoboCasa GR1 tabletop tasks, SimplerEnv, and real G1 evaluation.
+- **More complete deployment path:** N1.7 adds full-pipeline ONNX and TensorRT export support and improves deployment consistency across desktop GPUs and edge platforms.
+- **More predictable runtime behavior:** Policy serving, rollout recording, evaluation, and configuration validation have been hardened so errors are easier to diagnose.
 
-## Target Audience
+<details>
+<summary>Detailed changes from N1.6</summary>
 
-GR00T N1.5 is intended for researchers and professionals in humanoid robotics. This repository provides tools to:
+These are the main code, model, training, evaluation, and deployment changes
+that distinguish the current N1.7 main branch from the N1.6 / 1D6 code path.
+Use the [`n1d6` branch](https://github.com/NVIDIA/Isaac-GR00T/tree/n1d6) when you need
+the N1.6 model package and runtime behavior.
 
-- Leverage a pre-trained foundation model for robot control
-- Fine-tune on small, custom datasets
-- Adapt the model to specific robotics tasks with minimal data
-- Deploy the model for inference
+- Model package changed from `gr00t_n1d6` to `gr00t_n1d7`, so codepaths and processor metadata move to the N1.7 namespace.
+- VLM backbone changed from vendored Eagle, `nvidia/Eagle-Block2A-2B-v2`, to `nvidia/Cosmos-Reason2-2B` via Qwen3-VL.
+- Transformers changed from `4.51.3` to `4.57.3` to support the newer Qwen3-VL stack.
+- Model defaults changed: `select_layer` `16` to `12`, `tune_top_llm_layers` `4` to `0`, and `load_bf16` `true` to `false`.
+- State and action dimensions expanded from `29` to `132`, and `action_horizon` expanded from `16` to `40`.
+- Action head remains flow-matching DiT, but changes from `32` to `16` diffusion layers and adds newer N1.7 behavior options.
+- Dataset input handling now supports multiple dataset paths and `ds_weights_alpha` for dataset mixtures.
+- The rollout CLI flag was renamed from `--action-horizon` to `--execution-horizon` to clarify how many predicted actions are executed per policy call.
+- Server/client transport has stronger object-dtype ndarray serialization and cleaner socket timeout behavior.
 
-The focus is on enabling customization of robot behaviors through finetuning.
+</details>
 
-## Prerequisites
+---
 
-- We have tested the code on Ubuntu 20.04 and 22.04, GPU: H100, L40, RTX 4090, and A6000 for finetuning and Python==3.10, CUDA version 12.4.
-- Additionally, successful finetuning and inference have been verified on Ubuntu 22.04 with GPU: RTX 3090 Ti, Python==3.10, CUDA version 11.8.
-- For inference, we have tested on Ubuntu 20.04 and 22.04, GPU: RTX 3090, RTX 3090 Ti, RTX 4090, and A6000.
-- If you haven't installed CUDA (version 12.4 recommended, but 11.8 also confirmed working), please follow the instructions [here](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) to install it.
-- If you haven't installed tensorrt, please follow the instructions [here](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/installing.html#) to install it.
-- Please make sure you have the following dependencies installed in your system: `ffmpeg`, `libsm6`, `libxext6`
+## Installation
 
-## Installation Guide
+### Hardware Requirements
 
-Clone the repo:
+**Inference:** 1 GPU with 16 GB+ VRAM (e.g., RTX 4090, L40, H100, Jetson AGX Thor/Orin, DGX Spark).
 
+**Fine-tuning:** 1 or more GPUs with 40 GB+ VRAM recommended. We recommend H100 or L40 nodes for optimal performance. Other hardware (e.g., A6000) works but may require longer training time. See the [Hardware Recommendation Guide](getting_started/hardware_recommendation.md) for detailed specs.
+
+**CUDA / Python per platform:** dGPU on CUDA 12.8 with Python 3.12; Jetson Orin on CUDA 12.6 with Python 3.10; Jetson Thor and DGX Spark on CUDA 13.0 with Python 3.12. The per-platform install scripts and Dockerfiles live under `scripts/deployment/`; see the [Deployment & Inference Guide](scripts/deployment/README.md) for the full matrix.
+
+### Clone the Repository
+
+GR00T relies on submodules for certain dependencies. Include them when cloning:
+
+**Note:** `git-lfs` is **required** to download parquet data files in `demo_data/`. Install it before cloning: `sudo apt install git-lfs && git lfs install`.
 ```sh
-git clone https://github.com/NVIDIA/Isaac-GR00T
+git clone --recurse-submodules https://github.com/NVIDIA/Isaac-GR00T
 cd Isaac-GR00T
 ```
 
-Create a new conda environment and install the dependencies. We recommend Python 3.10:
-
-> Note: CUDA 12.4 is recommended and officially tested. However, CUDA 11.8 has also been verified to work.
-> In such cases, make sure to install a compatible version of `flash-attn` manually (e.g., `flash-attn==2.8.2` was confirmed working with CUDA 11.8).
+If you've already cloned without submodules, initialize them separately:
 
 ```sh
-conda create -n gr00t python=3.10
-conda activate gr00t
-pip install --upgrade setuptools
-pip install -e .[base]
-pip install --no-build-isolation flash-attn==2.7.1.post4 
+git submodule update --init --recursive
 ```
 
-## Getting started with this repo
+### Set Up the Environment
 
-We provide accessible Jupyter notebooks and detailed documentation in the [`./getting_started`](./getting_started) folder. Utility scripts can be found in the [`./scripts`](./scripts) folder. Additionally, a comprehensive tutorial for finetuning the model on the SO-101 robot is available on [HuggingFace](https://huggingface.co/blog/nvidia/gr00t-n1-5-so101-tuning).
+GR00T uses [uv](https://github.com/astral-sh/uv) for fast, reproducible dependency management. Install uv first:
 
-## 0. Quick Start
-
-Download the model checkpoint and run the inference service.
-```bash
-python scripts/inference_service.py --model-path nvidia/GR00T-N1.5-3B --server
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-On a different terminal, run the client mode to send requests to the server. This will send a random observation to the server and get an action back.
-```bash
-python scripts/inference_service.py  --client
+#### dGPU (x86_64) — Default
+
+Install FFmpeg (required by `torchcodec`, the only supported video backend):
+```sh
+sudo apt-get update && sudo apt-get install -y ffmpeg
+```
+> **FFmpeg version:** `torchcodec==0.8.0` supports **FFmpeg 4-7 only**. On Ubuntu 25.10+/26.04 the `ffmpeg` package is version 8, which `torchcodec` cannot load (`RuntimeError: Could not load libtorchcodec ... We support versions 4, 5, 6 and 7`). On those distros install an FFmpeg&lt;8 runtime instead, e.g. `conda install -c conda-forge 'ffmpeg<8'`, and make sure its libraries are on `LD_LIBRARY_PATH`.
+
+Create the environment and install GR00T:
+```sh
+uv sync --python 3.12
+```
+GPU dependencies (flash-attn, TensorRT, etc.) are included in the default install.
+
+Verify the installation:
+```sh
+uv run python -c "import gr00t; print('GR00T installed successfully')"
 ```
 
-## 1. Data Format & Loading
+> **Hugging Face access (required):** GR00T's VLM backbone is [`nvidia/Cosmos-Reason2-2B`](https://huggingface.co/nvidia/Cosmos-Reason2-2B), a **gated** model that every GR00T checkpoint (including the base `nvidia/GR00T-N1.7-3B`) loads on first use. Before running inference or finetuning, request access on the model page and authenticate:
+> ```sh
+> uv run hf auth login   # or: export HF_TOKEN=<your_token>
+> ```
+> Without access, model loading fails with a `GatedRepoError` / `401 Client Error`.
 
-- To load and process the data, we use [Huggingface LeRobot data](https://github.com/huggingface/lerobot), but with a more detailed modality and annotation schema (we call it "LeRobot compatible data schema").
-- An example of LeRobot dataset is stored here: `./demo_data/robot_sim.PickNPlace`. (with additional [`modality.json`](./demo_data/robot_sim.PickNPlace/meta/modality.json) file)
-- Detailed explanation of the dataset format is available in [`getting_started/LeRobot_compatible_data_schema.md`](getting_started/LeRobot_compatible_data_schema.md)
-- We support multiple embodiments with the [`EmbodimentTag`](getting_started/4_deeper_understanding.md#embodiment-action-head-fine-tuning) system.
-- Once your data is organized in this format, you can load the data using `LeRobotSingleDataset` class.
+> **`flash-attn` message on every `uv run`:** You may see `Installing flash-attn...` each time you run `uv run`. This is a known `uv` behavior with URL-pinned wheel sources — `uv` re-validates the cached wheel against the source URL on each invocation. It is **not** rebuilding from source; the wheel is already cached locally and the operation takes 2-3 seconds. This affects platforms that use URL-pinned flash-attn wheels (x86_64 and aarch64). 
+> To suppress it, remove the `flash-attn` entries under `[tool.uv.sources]` in your local `pyproject.toml` after the initial install. But that will break `uv lock` and cause flash-attn to build from source on next lock regeneration.
 
-```python
-from gr00t.data.dataset import LeRobotSingleDataset
-from gr00t.data.embodiment_tags import EmbodimentTag
-from gr00t.data.dataset import ModalityConfig
-from gr00t.experiment.data_config import DATA_CONFIG_MAP
+<details>
+<summary><strong>Alternative: pip install (without uv)</strong></summary>
 
-# get the data config
-data_config = DATA_CONFIG_MAP["fourier_gr1_arms_only"]
-
-# get the modality configs and transforms
-modality_config = data_config.modality_config()
-transforms = data_config.transform()
-
-# This is a LeRobotSingleDataset object that loads the data from the given dataset path.
-dataset = LeRobotSingleDataset(
-    dataset_path="demo_data/robot_sim.PickNPlace",
-    modality_configs=modality_config,
-    transforms=None,  # we can choose to not apply any transforms
-    embodiment_tag=EmbodimentTag.GR1, # the embodiment to use
-)
-
-# This is an example of how to access the data.
-dataset[5]
+If you prefer pip/conda over uv, create a Python 3.12 virtualenv and install:
+```sh
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e .
 ```
+Note: GPU dependencies (flash-attn, TensorRT) may require manual installation with pip. The `uv` workflow handles these automatically.
+</details>
 
-- [`getting_started/0_load_dataset.ipynb`](getting_started/0_load_dataset.ipynb) is an interactive tutorial on how to load the data and process it to interface with the GR00T N1.5 model.
-- [`scripts/load_dataset.py`](scripts/load_dataset.py) is an executable script with the same content as the notebook.
+> **If fine-tuning fails with `CUDA_HOME is unset`:** Run `bash scripts/deployment/dgpu/install_deps.sh` once to configure CUDA paths, or manually `export CUDA_HOME=/usr/local/cuda`.
 
-Try run the script to load the dataset
-```bash
-python scripts/load_dataset.py --dataset-path ./demo_data/robot_sim.PickNPlace
-```
+> **CUDA 13.x Users (Thor, Spark, and other CUDA 13+ platforms):** PyTorch 2.7 pins Triton to 3.3.1, which does not recognize CUDA major version 13+. This causes a `RuntimeError` in Triton's `ptx_get_version()`. Run `scripts/patch_triton_cuda13.sh` to fix:
+> ```sh
+> uv run bash scripts/patch_triton_cuda13.sh
+> ```
 
-## 2. Inference
+> **GB300 (sm_103) Users:** Triton 3.3.1 (pinned by PyTorch 2.7) does not support the GB300 GPU architecture (sm_103). `torch.compile` will fail on GB300. Use PyTorch eager mode or TensorRT inference instead. Triton 3.5.1+ adds sm_103 support but is not yet compatible with the pinned PyTorch version.
 
-* The GR00T N1.5 model is hosted on [Huggingface](https://huggingface.co/nvidia/GR00T-N1.5-3B)
-* Example cross embodiment dataset is available at [demo_data/robot_sim.PickNPlace](./demo_data/robot_sim.PickNPlace)
+> **Video Backend:** GR00T uses [`torchcodec`](https://github.com/pytorch/torchcodec) as its sole video decoding backend. Backends such as `decord` and `pyav` are no longer supported. `torchcodec` 0.8.0 requires **FFmpeg 4-7** (FFmpeg 8 is not supported — see the FFmpeg version note above) and supports H.264 on all platforms; AV1 decoding is not guaranteed (convert AV1 datasets to H.264 with `examples/SimplerEnv/convert_av1_to_h264.py`). On aarch64 platforms (Thor, Orin), `torchcodec` is built from source during `install_deps.sh` because pre-built wheels are not available — if you encounter a `NotImplementedError`, ensure the build completed successfully.
 
-### 2.1 Inference with PyTorch
-
-```python
-from gr00t.model.policy import Gr00tPolicy
-from gr00t.data.embodiment_tags import EmbodimentTag
-
-# 1. Load the modality config and transforms, or use above
-modality_config = ComposedModalityConfig(...)
-transforms = ComposedModalityTransform(...)
-
-# 2. Load the dataset
-dataset = LeRobotSingleDataset(.....<Same as above>....)
-
-# 3. Load pre-trained model
-policy = Gr00tPolicy(
-    model_path="nvidia/GR00T-N1.5-3B",
-    modality_config=modality_config,
-    modality_transform=transforms,
-    embodiment_tag=EmbodimentTag.GR1,
-    device="cuda"
-)
-
-# 4. Run inference
-action_chunk = policy.get_action(dataset[0])
-```
-
-- [`getting_started/1_gr00t_inference.ipynb`](getting_started/1_gr00t_inference.ipynb) is an interactive Jupyter notebook tutorial to build an inference pipeline.
-
-User can also run the inference service using the provided script. The inference service can run in either server mode or client mode.
+<details>
+<summary><strong>DGX Spark</strong> (tested with DGX Spark GB10)</summary>
 
 ```bash
-# server
-python scripts/inference_service.py --model-path nvidia/GR00T-N1.5-3B --server
-
-# client
-python scripts/inference_service.py  --client
+bash scripts/deployment/spark/install_deps.sh
+source .venv/bin/activate
+source scripts/activate_spark.sh
 ```
 
-### 2.2 Inference with Python TensorRT (Optional)
+See the [Spark setup guide](scripts/deployment/README.md#dgx-spark-setup) for Docker and bare metal details.
+</details>
 
-To inference with ONNX and TensorRT, please refer to [`deployment_scripts/README.md`](deployment_scripts/README.md).
+<details>
+<summary><strong>Jetson AGX Thor</strong> (tested with JetPack 7.1)</summary>
 
-## 3. Fine-Tuning
+> **flash-attn on older systems (e.g., Ubuntu 20.04 with glibc < 2.35):** The pre-built `flash-attn` wheel may fail with `ImportError: glibc_compat.so: cannot open shared object file`. To fix this, build from source:
+> ```sh
+> uv pip install flash-attn==2.7.4.post1 --no-binary flash-attn --no-cache
+> ```
+> This compiles locally (~10-30 minutes) and avoids the glibc compatibility issue.
 
-Users can run the finetuning script below to finetune the model with the example dataset. A tutorial is available in [`getting_started/2_finetuning.ipynb`](getting_started/2_finetuning.ipynb).
-
-Then run the finetuning script:
 ```bash
-# first run --help to see the available arguments
-python scripts/gr00t_finetune.py --help
-
-# then run the script
-python scripts/gr00t_finetune.py --dataset-path ./demo_data/robot_sim.PickNPlace --num-gpus 1
+bash scripts/deployment/thor/install_deps.sh
+source .venv/bin/activate
+source scripts/activate_thor.sh
 ```
 
-**Note**: If you are finetuning on a 4090, you need to pass the `--no-tune_diffusion_model` flag when running `gr00t_finetune.py` to avoid CUDA out of memory.
+See the [Thor setup guide](scripts/deployment/README.md#jetson-thor-setup) for Docker and bare metal details.
+</details>
 
-The recommended finetuning configuration is to boost your batch size to the max, and train for 20k steps.
+<details>
+<summary><strong>Jetson Orin</strong> (tested with JetPack 6.2)</summary>
 
-*Hardware Performance Considerations*
-- **Finetuning Performance**: We used 1 H100 node or L40 node for optimal finetuning. Other hardware configurations (e.g. A6000, RTX 4090) will also work but may take longer to converge. The exact batch size is dependent on the hardware, and on which component of the model is being tuned.
-- **LoRA finetuning**: We used 2 A6000 GPUs or 2 RTX 4090 GPUs for LoRA finetuning. Users can try out different configurations for effective finetuning.
-- **Inference Performance**: For real-time inference, most modern GPUs perform similarly when processing a single sample. Our benchmarks show minimal difference between L40 and RTX 4090 for inference speed.
-
-For new embodiment finetuning, checkout our notebook in [`getting_started/3_0_new_embodiment_finetuning.md`](getting_started/3_0_new_embodiment_finetuning.md).
-
-### Choosing the Right Embodiment Head
-
-<div align="center">
-<img src="media/robots-banner.png" width="1000" alt="robots-banner">
-</div>
-
-GR00T N1.5 provides three pretrained embodiment heads optimized for different robot configurations:
-
-- **`EmbodimentTag.GR1`**: Designed for humanoid robots with dexterous hands using absolute joint space control
-- **`EmbodimentTag.OXE_DROID`**: Optimized for single arm robots using delta end-effector (EEF) control  
-- **`EmbodimentTag.AGIBOT_GENIE1`**: Built for humanoid robots with grippers using absolute joint space control
-- **`EmbodimentTag.NEW_EMBODIMENT`**: (Non-pretrained) New embodiment head for finetuning on new robot embodiments
-
-Select the embodiment head that best matches your robot's configuration for optimal finetuning performance. For detailed information on the observation and action spaces, see [`EmbodimentTag`](getting_started/4_deeper_understanding.md#embodiment-action-head-fine-tuning).
-
-
-### Sim Env: [robocasa-gr1-tabletop-tasks](https://github.com/robocasa/robocasa-gr1-tabletop-tasks)
-
-Sample dataset for finetuning can be downloaed from our huggingface [here](https://huggingface.co/datasets/nvidia/PhysicalAI-Robotics-GR00T-X-Embodiment-Sim)
-
-For Simulation Evaluation, please refer to [robocasa-gr1-tabletop-tasks](https://github.com/robocasa/robocasa-gr1-tabletop-tasks)
-
-
-## 4. Evaluation
-
-To conduct an offline evaluation of the model, we provide a script that evaluates the model on a dataset and plots it out. Quick try: `python scripts/eval_policy.py --plot --model_path nvidia/GR00T-N1.5-3B`
-
-Or you can run the newly trained model in client-server mode.
-
-Run the newly trained model
 ```bash
-python scripts/inference_service.py --server \
-    --model-path <MODEL_PATH> \
-    --embodiment-tag new_embodiment
-    --data-config <DATA_CONFIG>
+bash scripts/deployment/orin/install_deps.sh
+source .venv/bin/activate
+source scripts/activate_orin.sh
 ```
 
-Run the offline evaluation script
+See the [Orin setup guide](scripts/deployment/README.md#jetson-orin-setup) for Docker and bare metal details.
+</details>
+
+> ⚠️ **aarch64 users (Spark / Thor / Orin):** After running `install_deps.sh`, always
+> activate the venv with `source .venv/bin/activate && source scripts/activate_<platform>.sh`
+> (`activate_spark.sh`, `activate_thor.sh`, or `activate_orin.sh`) and run the example
+> commands in this guide with **plain `python`** / `torchrun`, not `uv run python` /
+> `uv run torchrun`. The latter will re-sync against the root `pyproject.toml` (which targets
+> x86_64 Python 3.12) and destroy the platform-specific environment. See the
+> [Deployment & Inference Guide](scripts/deployment/README.md#platform-specific-setup) for
+> per-platform Docker and bare-metal setup.
+
+
+For a containerized setup that avoids system-level dependency conflicts, see our [Docker Setup Guide](docker/README.md). The recommended container workflow is to start the image first, then clone or pull the repo inside the running container so your checkout uses the image's prebuilt dependency environment.
+
+---
+
+## LeRobot Integration
+
+GR00T N1.7 is also available through Hugging Face LeRobot via the `groot` policy type. Use the [LeRobot GR00T documentation](https://github.com/huggingface/lerobot/blob/main/docs/source/groot.mdx) for LeRobot-native training, evaluation, and rollout workflows. Use this repository for the reference GR00T implementation, model internals, deployment tooling, and benchmark-specific examples.
+
+---
+
+## Model Checkpoints & Embodiment Tags
+
+### Checkpoints
+
+| Checkpoint | Type | Embodiment Tag | Description |
+|------------|------|---------------|-------------|
+| [`nvidia/GR00T-N1.7-3B`](https://huggingface.co/nvidia/GR00T-N1.7-3B) | Base | See [pretrain tags](getting_started/policy.md#--embodiment-tag) | Base model (3B params) — zero-shot inference on pretrain embodiments, or finetune for new tasks |
+| [`nvidia/GR00T-N1.7-LIBERO`](https://huggingface.co/nvidia/GR00T-N1.7-LIBERO) | Finetuned | `LIBERO_PANDA` | Finetuned on [LIBERO](https://libero-project.github.io/) benchmark (Franka Panda) |
+| [`nvidia/GR00T-N1.7-DROID`](https://huggingface.co/nvidia/GR00T-N1.7-DROID) | Finetuned | `OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT` | Finetuned on [DROID](https://droid-dataset.github.io/) dataset |
+| [`nvidia/GR00T-N1.7-SimplerEnv-Bridge`](https://huggingface.co/nvidia/GR00T-N1.7-SimplerEnv-Bridge) | Finetuned | `SIMPLER_ENV_WIDOWX` | Finetuned on SimplerEnv Bridge (WidowX) |
+| [`nvidia/GR00T-N1.7-SimplerEnv-Fractal`](https://huggingface.co/nvidia/GR00T-N1.7-SimplerEnv-Fractal) | Finetuned | `SIMPLER_ENV_GOOGLE` | Finetuned on SimplerEnv Fractal (Google Robot) |
+
+### Embodiment Tags
+
+Every inference or finetuning command requires an `--embodiment-tag`. The tag determines which modality config (state/action keys, normalization) the model uses. Tags are **case-insensitive**.
+
+For the full list of pretrain and posttrain tags, see the [Policy API Guide — Embodiment Tags](getting_started/policy.md#--embodiment-tag).
+
+---
+
+## Data Format
+
+GR00T uses a flavor of the [LeRobot v2 dataset format](https://github.com/huggingface/lerobot) with an additional `meta/modality.json` file that describes state/action/video structure. A dataset looks like:
+
+```
+my_dataset/
+  meta/
+    info.json            # dataset metadata
+    episodes.jsonl       # episode index and lengths
+    tasks.jsonl          # language task descriptions
+    modality.json        # state/action/video key mapping (GR00T-specific)
+  data/chunk-000/        # parquet files (state, action per timestep)
+  videos/chunk-000/      # mp4 video files per episode
+```
+
+The `modality.json` maps how the concatenated state/action arrays split into named fields (e.g., `x`, `y`, `z`, `gripper`) and which video keys are available. This is what the embodiment tag uses to interpret the data.
+
+**Included demo datasets** (ready to use, no download needed):
+
+| Dataset | Robot | Embodiment Tag | Use Case |
+|---------|-------|---------------|----------|
+| `demo_data/droid_sample` | DROID (3 episodes) | `OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT` | Zero-shot or finetuned inference (DROID) |
+| `demo_data/libero_demo` | LIBERO Panda (5 episodes) | `LIBERO_PANDA` | Inference with finetuned checkpoint |
+| `demo_data/simplerenv_bridge_sample` | WidowX (SimplerEnv Bridge) | `SIMPLER_ENV_WIDOWX` | Inference with finetuned SimplerEnv Bridge checkpoint |
+| `demo_data/simplerenv_fractal_sample` | Google Robot (SimplerEnv Fractal) | `SIMPLER_ENV_GOOGLE` | Inference with finetuned SimplerEnv Fractal checkpoint |
+| `demo_data/cube_to_bowl_5` | SO100 arm (5 episodes) | `NEW_EMBODIMENT` | Fine-tuning custom embodiment example |
+| `demo_data/cube_to_bowl_5_with_mask` | SO100 arm + per-frame masks | `NEW_EMBODIMENT` | [Mask-guided background suppression](examples/mask-guided-background-suppression/README.md) example |
+
+> To generate more DROID episodes: `python scripts/download_droid_sample.py --num-episodes 10`
+
+**Using your own data:** Convert your demonstrations to the format above. If coming from LeRobot v3, use the conversion helper in its own environment:
 ```bash
-python scripts/eval_policy.py --plot \
+cd scripts/lerobot_conversion
+uv venv
+source .venv/bin/activate
+uv pip install -e . --verbose
+python convert_v3_to_v2.py --repo-id <DATASET_REPO_ID>
+```
+See the full [Data Preparation Guide](getting_started/data_preparation.md) for schema details and examples.
+
+---
+
+## Inference
+
+> **Prefer an interactive walkthrough?** The [`getting_started/GR00T_inference.ipynb`](getting_started/GR00T_inference.ipynb) notebook steps through loading the model and predicting actions from observations on a sample dataset.
+
+### Zero-Shot Inference (Base Model)
+
+The included `demo_data/droid_sample` dataset works with the base model out of the box — no finetuning or checkpoint download needed:
+
+```bash
+uv run python scripts/deployment/standalone_inference_script.py \
+    --model-path nvidia/GR00T-N1.7-3B \
+    --dataset-path demo_data/droid_sample \
+    --embodiment-tag OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT \
+    --traj-ids 1 2 \
+    --inference-mode pytorch \
+    --execution-horizon 8
+```
+
+This runs open-loop inference on 2 DROID episodes, comparing predicted actions against ground truth. The base model downloads automatically from HuggingFace on first run (~6 GB).
+
+> **Note:** The base model loads the gated `nvidia/Cosmos-Reason2-2B` backbone, so this command requires Hugging Face access (see [Set Up the Environment](#set-up-the-environment)). Without it the run fails with a `GatedRepoError`.
+
+### Finetuned Inference
+
+For posttrain embodiments, use a finetuned checkpoint. Most finetuned checkpoints (e.g., DROID, SimplerEnv) have a flat file structure and can be passed directly as a HuggingFace model ID — no manual download needed:
+
+```bash
+uv run python scripts/deployment/standalone_inference_script.py \
+    --model-path nvidia/GR00T-N1.7-DROID \
+    --dataset-path demo_data/droid_sample \
+    --embodiment-tag OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT \
+    --traj-ids 1 2 \
+    --inference-mode pytorch \
+    --execution-horizon 8
+```
+
+Some checkpoints (e.g., LIBERO) use a nested folder structure with model files under a subfolder. HuggingFace does not support nested repo paths in `--model-path`, so you must download first:
+
+```bash
+uv run hf download nvidia/GR00T-N1.7-LIBERO \
+    --include "libero_10/config.json" "libero_10/embodiment_id.json" \
+    "libero_10/model-*.safetensors" "libero_10/model.safetensors.index.json" \
+    "libero_10/processor_config.json" "libero_10/statistics.json" \
+    --local-dir checkpoints/GR00T-N1.7-LIBERO
+```
+
+```bash
+uv run python scripts/deployment/standalone_inference_script.py \
+    --model-path checkpoints/GR00T-N1.7-LIBERO/libero_10 \
+    --dataset-path demo_data/libero_demo \
+    --embodiment-tag LIBERO_PANDA \
+    --traj-ids 0 1 2 \
+    --inference-mode pytorch \
+    --execution-horizon 8
+```
+
+### Server-Client Inference (for Deployment)
+
+For real-world deployment or simulation evaluation, use the server-client architecture. The policy runs on a GPU server; a lightweight client sends observations and receives actions over ZMQ.
+
+**Terminal 1 — Start the policy server:**
+```bash
+uv run python gr00t/eval/run_gr00t_server.py \
+    --model-path nvidia/GR00T-N1.7-3B \
+    --embodiment-tag OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT \
+    --device cuda:0
+```
+
+**Terminal 2 — Run open-loop evaluation as a client:**
+```bash
+uv run python gr00t/eval/open_loop_eval.py \
+    --dataset-path demo_data/droid_sample \
+    --embodiment-tag OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT \
+    --host 127.0.0.1 \
+    --port 5555 \
+    --traj-ids 1 2 \
+    --execution-horizon 8
+```
+
+> **Tip:** If you get `ZMQError: Address already in use`, the default port 5555 is occupied. Use `--port <other_port>`.
+
+For connecting to a real robot (e.g., DROID hardware), see [examples/DROID/README.md](examples/DROID/README.md). For faster inference with TensorRT, see the [Deployment & Inference Guide](scripts/deployment/README.md).
+
+See the complete [Policy API Guide](getting_started/policy.md) for documentation on observation/action formats, batched inference, and troubleshooting.
+
+---
+
+## Fine-tuning
+
+### Reproducing Benchmark Results
+
+Each benchmark has a self-contained README with dataset download, finetune, and evaluation commands:
+
+| Benchmark | Embodiment | Guide |
+|-----------|-----------|-------|
+| LIBERO | `LIBERO_PANDA` | [examples/LIBERO/README.md](examples/LIBERO/README.md) |
+| SimplerEnv (Fractal) | `SIMPLER_ENV_GOOGLE` | [examples/SimplerEnv/README.md](examples/SimplerEnv/README.md) |
+| SimplerEnv (Bridge) | `SIMPLER_ENV_WIDOWX` | [examples/SimplerEnv/README.md](examples/SimplerEnv/README.md) |
+| SO100 | `NEW_EMBODIMENT` | [examples/SO100/README.md](examples/SO100/README.md) |
+
+### Humanoid Whole-Body Control (SONIC)
+
+GR00T N1.7 supports whole-body humanoid control via the `UNITREE_G1_SONIC` embodiment tag and the [GEAR-SONIC](https://github.com/NVlabs/GR00T-WholeBodyControl) controller. In this workflow, the VLA predicts compact latent action tokens that a learned whole-body controller decodes into full-body joint commands — including legs, arms, and hands. A single policy produces language-conditioned, coordinated manipulation and locomotion end-to-end. SONIC supports whole-body coordination with precise hand and foot placements.
+
+The complete collect → finetune → deploy workflow is documented in the [GR00T-WholeBodyControl repository](https://github.com/NVlabs/GR00T-WholeBodyControl):
+
+- [Data collection](https://nvlabs.github.io/GR00T-WholeBodyControl/tutorials/data_collection.html) — VR teleoperation with SONIC for demonstration recording
+- [VLA Workflow](https://nvlabs.github.io/GR00T-WholeBodyControl/tutorials/vla_workflow.html) — finetuning Isaac-GR00T N1.7 on collected data and deploying the policy
+- [VLA Inference](https://nvlabs.github.io/GR00T-WholeBodyControl/tutorials/vla_inference.html) — running the PolicyServer + SONIC decoder for real-time control
+
+> **Note:** The `UNITREE_G1` embodiment tag is compatible with the [decoupled WBC](https://github.com/NVlabs/GR00T-WholeBodyControl/tree/main/decoupled_wbc) controller, but the end-to-end collect-finetune-deploy workflow is only supported for GEAR-SONIC (`UNITREE_G1_SONIC`).
+
+### Fine-tune on Your Own Robot ("NEW_EMBODIMENT")
+
+To finetune GR00T on your own robot data and configuration, follow the detailed tutorial at [`getting_started/finetune_new_embodiment.md`](getting_started/finetune_new_embodiment.md).
+
+Ensure your input data follows the [GR00T LeRobot format](#data-format), and specify your modality configuration via `--modality-config-path`.
+
+**Single GPU:**
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python \
+    gr00t/experiment/launch_finetune.py \
+    --base-model-path nvidia/GR00T-N1.7-3B \
+    --dataset-path demo_data/cube_to_bowl_5 \
+    --embodiment-tag NEW_EMBODIMENT \
+    --modality-config-path examples/SO100/so100_config.py \
+    --num-gpus 1 \
+    --output-dir /tmp/test_finetune \
+    --max-steps 2000 \
+    --global-batch-size 32 \
+    --dataloader-num-workers 4
+```
+
+**Multi-GPU (e.g., 8xH100):**
+```bash
+uv run torchrun --nproc_per_node=8 --master_port=29500 \
+    gr00t/experiment/launch_finetune.py \
+    --base-model-path nvidia/GR00T-N1.7-3B \
+    --dataset-path demo_data/cube_to_bowl_5 \
+    --embodiment-tag NEW_EMBODIMENT \
+    --modality-config-path examples/SO100/so100_config.py \
+    --num-gpus 8 \
+    --output-dir /tmp/test_finetune_8gpu \
+    --max-steps 2000 \
+    --global-batch-size 32 \
+    --dataloader-num-workers 4
+```
+
+Replace `demo_data/cube_to_bowl_5` and `examples/SO100/so100_config.py` with your own dataset and modality config. See [`examples/SO100`](examples/SO100/README.md) for a complete walkthrough.
+
+> **Note:** Use `uv run torchrun` (not bare `torchrun`) to ensure the correct virtual environment is used. Add `--use-wandb` to enable Weights & Biases logging. For more extensive configuration, use `gr00t/experiment/launch_train.py`.
+
+### Training Tips
+
+- Maximize batch size for your hardware and train for a few thousand steps.
+- Users may observe 5-6% variance between runs due to non-deterministic image augmentations. Keep this in mind when comparing to reported benchmarks.
+- **`--state_dropout_prob`** (model config default: 0.8; finetune CLI default: 0.2; see `gr00t/configs/finetune_config.py`): Randomly drops state inputs during training to improve generalization and reduce state-dependency. The shipped benchmark scripts override the CLI default per suite: LIBERO 10-Long uses 0.2 (the CLI default), SimplerEnv Bridge uses 0.8, SimplerEnv Fractal uses 0.5. If your task relies heavily on proprioceptive state, lower this value.
+
+---
+
+## Evaluation
+
+### Open-Loop Evaluation
+
+Compare predicted actions against ground truth from your dataset:
+
+```bash
+uv run python gr00t/eval/open_loop_eval.py \
     --dataset-path <DATASET_PATH> \
-    --embodiment-tag new_embodiment \
-    --data-config <DATA_CONFIG>
+    --embodiment-tag NEW_EMBODIMENT \
+    --model-path <CHECKPOINT_PATH> \
+    --traj-ids 0 \
+    --execution-horizon 16
 ```
 
-You will then see a plot of Ground Truth vs Predicted actions, along with unnormed MSE of the actions. This would give you an indication if the policy is performing well on the dataset.
+This generates a visualization at `/tmp/open_loop_eval/traj_{traj_id}.jpeg` with ground truth vs. predicted actions and MSE metrics. Use `--save-plot-path <dir>` to save plots to a custom location.
 
-## Jetson Deployment
+### Closed-Loop Evaluation
 
-A detailed guide for deploying GR00T N1.5 on Jetson is available in [`deployment_scripts/README.md`](deployment_scripts/README.md).
-
-Here's comparison of E2E performance between PyTorch and TensorRT on Thor
-
-<div align="center">
-<img src="media/thor-perf.png" width="1200" alt="thor-perf">
-</div>
-
-Model latency measured by `trtexec` with batch_size=1.     
-| Model Name                                     |Thor benchmark perf (ms) (FP16) |Thor benchmark perf (ms) (FP8+FP4) |
-|:----------------------------------------------:|:------------------------------:|:---------------------------------:|
-| Action_Head - process_backbone_output          | 2.35                           | /                                 |
-| Action_Head - state_encoder                    | 0.04                           | /                                 |
-| Action_Head - action_encoder                   | 0.10                           | /                                 |
-| Action_Head - DiT                              | 5.46                           | 3.41                              |
-| Action_Head - action_decoder                   | 0.03                           | /                                 |
-| VLM - ViT                                      | 5.21                           | 4.10                              |
-| VLM - LLM                                      | 8.53                           | 5.81                              |
-      
-**Note**: The module latency (e.g., DiT Block) in pipeline is slightly longer than the model latency in benchmark table above because the module (e.g., Action_Head - DiT) latency not only includes the model latency in table above but also accounts for the overhead of data transfer from PyTorch to TRT and returning from TRT to PyTorch.
-
-# FAQ
-
-*Does it work on CUDA ARM Linux?*
-- Yes, visit [jetson-containers](https://github.com/dusty-nv/jetson-containers/tree/master/packages/robots/Isaac-GR00T). 
-
-*I have my own data, what should I do next for finetuning?*
-- This repo assumes that your data is already organized according to the LeRobot format. 
-
-
-*What is Modality Config? Embodiment Tag? and Transform Config?*
-- Embodiment Tag: Defines the robot embodiment used, non-pretrained embodiment tags are all considered as `new_embodiment`.
-- Modality Config: Defines the modalities used in the dataset (e.g. video, state, action)
-- Transform Config: Defines the Data Transforms applied to the data during dataloading.
-- For more details, see [`getting_started/4_deeper_understanding.md`](getting_started/4_deeper_understanding.md)
-
-*What is the inference speed for Gr00tPolicy?*
-
-Below are benchmark results based on a single H100 GPU. Performance will be slightly slower on consumer GPUs like RTX 4090 for inference (single sample processing):
-
-| Module | Inference Speed |
-|----------|------------------|
-| VLM Backbone | 23.18 ms |
-| Action Head with 4 diffusion steps | 4 x 6.18 ms = 24.7 ms |
-| Full Model | 47.88 ms |
-
-We noticed that 4 denoising steps are sufficient during inference.
-
-*How to train with multiple datasets?*
-
-You can train with multiple datasets by providing a list of dataset paths to the `dataset_path` argument.
+Test your model in simulation or on real hardware using the server-client architecture:
 
 ```bash
-python scripts/gr00t_finetune.py --dataset-path <DATASET1> <DATASET2> --num-gpus 1
+# Start the policy server
+uv run python gr00t/eval/run_gr00t_server.py \
+    --embodiment-tag NEW_EMBODIMENT \
+    --model-path <CHECKPOINT_PATH> \
+    --device cuda:0 \
+    --host 0.0.0.0 --port 5555
 ```
 
-By default, the `gr00t_finetune.py` imposes equal weights to all datasets, with `balance_dataset_weights` and `balance_trajectory_weights` set to `True`. For more details, see the `LeRobotMixtureDataset` class definition in `gr00t/data/dataset.py`. Users can also use the `LeRobotMixtureDataset` class directly to train with multiple datasets with different embodiments, transforms, and sampling weights.
+```python
+from gr00t.policy.server_client import PolicyClient
 
-*Is LoRA finetuning supported?*
+policy = PolicyClient(host="localhost", port=5555)
+env = YourEnvironment()
+obs, info = env.reset()
+action, info = policy.get_action(obs)
+obs, reward, done, truncated, info = env.step(action)
+```
 
-Yes, you can use LoRA finetuning to finetune the model. This can be enabled by indicating `--lora_rank 64  --lora_alpha 128` in the finetuning script. However, we recommend using the full model finetuning for better performance.
+**Debugging with ReplayPolicy:** To verify your environment setup without a trained model, start the server with `--dataset-path <DATASET_PATH>` (omit `--model-path`) to replay recorded actions from the dataset.
 
-*How to use GR00T on Blackwell Architecture?*
+See the complete [Policy API Guide](getting_started/policy.md) for observation/action formats, batched inference, and troubleshooting.
 
-The SO-101 demo has been tested on an RTX Pro 6000 Workstation Edition GPU.
+### Benchmark Examples
 
- These were the steps necessary for testing. In short, what's different is installing a particular version of PyTorch, then building Flash Attention from source, then using it. These instructions may need to be adapted for your particular machine.
+We support evaluation on public benchmarks using a server-client architecture. The policy server reuses the project root's uv environment; simulation clients have individual setup scripts.
 
-1. Clone the GR00T repo.
-2. Create and activate a GR00T conda environment as normal.
-3. Install a stable version of PyTorch according to your CUDA version. Find the correct version using the helper website [here](https://pytorch.org/get-started/locally/). Example for CUDA 12.8:
-`pip3 install torch torchvision`
-4. To confirm compatability between torch and CUDA versions:
-`python -c "import torch; print(torch.version.cuda); print(torch.cuda.get_device_capability())"`
-5. Clone the `flash_attention` repo: 
-`git clone https://github.com/Dao-AILab/flash-attention.git`
-6. Checkout a recent version: `git checkout v2.8.3`
-7. Set the following environment variable in your terminal:
-`export TORCH_CUDA_ARCH_LIST="sm_120"`
-8. `cd flash-attention`
-9. Install flash-attn by running the following inside the flash-attention repo: `pip install .`
-10. Continue to post-training.
+You can use [the verification script](scripts/eval/check_sim_eval_ready.py) to verify that all dependencies are properly configured.
 
-**How to use `torchcodec` for video decoding?**
+#### One-Time Simulation Environment Setup
 
-Ensure you have the correct version of `torchcodec` installed. This also requires the correct version of `ffmpeg` installed. For more info, check out the [torchcodec documentation](https://github.com/pytorch/torchcodec).
+Each simulation benchmark needs a one-time environment setup before its first run. First install the shared system libraries:
 
-we tested it with `ffmpeg` version 7.0.1
 ```bash
-sudo apt-get update
-sudo apt-get install -y software-properties-common
-sudo add-apt-repository -y ppa:ubuntuhandbook1/ffmpeg7
-sudo apt-get update
-sudo apt-get install -y ffmpeg
-ffmpeg -version
+sudo apt update
+sudo apt install libegl1-mesa-dev libglu1-mesa
 ```
 
-If you encounter `ValueError: No valid stream found in input file.`, this requires you to use the correct version of `ffmpeg` and `torchcodec`.
+Then run the benchmark's own `setup_*.sh` script, linked from each simulation benchmark's README (LIBERO, SimplerEnv, robocasa, and robocasa-gr1). This only needs to run once per benchmark; afterward you just launch the server and client. The real-hardware/custom-embodiment workflows (DROID, RoboLab, SO100) have no simulation setup script; follow their own READMEs instead.
+
+**Zero-shot** (evaluate with the base model, no finetuning):
+- [DROID](examples/DROID/README.md) — real-world DROID robot (also available as the finetuned `nvidia/GR00T-N1.7-DROID` checkpoint; `examples/DROID/README.md` covers both paths)
+
+**Finetuned** (evaluate with finetuned checkpoints):
+- [DROID](examples/DROID/README.md) — real-world DROID robot via `nvidia/GR00T-N1.7-DROID`
+- [RoboLab](examples/RoboLab/README.md) — RoboLab simulation tasks via `nvidia/GR00T-N1.7-DROID`
+- [LIBERO](examples/LIBERO/README.md) — LIBERO benchmark (Franka Panda)
+- [SimplerEnv](examples/SimplerEnv/README.md) — Google Robot (Fractal) and WidowX (Bridge)
+- [SO100](examples/SO100/README.md) — SO100 custom embodiment workflow
+
+<details>
+<summary><strong>Adding a New Sim Benchmark</strong></summary>
+
+Each sim benchmark registers its environments under a gym env_name with the format `{prefix}/{task_name}` (e.g., `libero_sim/LIVING_ROOM_SCENE2_put_soup_in_basket`). The evaluation framework uses the prefix to look up the corresponding `EmbodimentTag` via a mapping in [`gr00t/eval/sim/env_utils.py`](gr00t/eval/sim/env_utils.py).
+
+> **Important:** The env_name prefix and the `EmbodimentTag` **name** are often different. For example, the prefix `libero_sim` maps to `EmbodimentTag.LIBERO_PANDA` (whose value happens to be `"libero_sim"`). Do not assume the prefix matches the tag name.
+
+To add a new benchmark:
+
+1. Add an entry to `ENV_PREFIX_TO_EMBODIMENT_TAG` in `gr00t/eval/sim/env_utils.py`:
+   ```python
+   ENV_PREFIX_TO_EMBODIMENT_TAG = {
+       ...
+       "my_new_benchmark": EmbodimentTag.MY_ROBOT,
+   }
+   ```
+2. If the benchmark has multiple env_name prefixes (e.g., `my_benchmark_v1`, `my_benchmark_v2`), all related prefixes **must** map to the same `EmbodimentTag`.
+3. Add corresponding test cases in `tests/gr00t/eval/sim/test_env_utils.py` and update the `test_all_known_prefixes_present` test.
+</details>
 
 
-# Contributing
 
-For more details, see [CONTRIBUTING.md](CONTRIBUTING.md)
+## Running Tests
 
+Install the development dependencies before running the test suite:
+```bash
+uv sync --python 3.12 --extra dev
+uv run python -m pytest
+```
 
-## License 
+Use targeted test paths for faster local checks, and reserve GPU-marked tests for machines with the required CUDA hardware.
+
+---
+
+## Contributions
+
+We welcome issues and pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute and for support details now that GR00T N1.7 has reached General Availability (GA).
+
+## License
+
+- **Code:** Apache 2.0 — see [LICENSE](LICENSE)
+- **Model weights:** [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
 
 ```
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -431,13 +627,13 @@ For more details, see [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Citation
 
-Nvidia Research. [website](https://research.nvidia.com/labs/lpr/publication/gr00tn1_2025/)
+[Paper Site](https://research.nvidia.com/labs/lpr/publication/gr00tn1_2025/)
 ```bibtex
 @inproceedings{gr00tn1_2025,
   archivePrefix = {arxiv},
   eprint     = {2503.14734},
   title      = {{GR00T} {N1}: An Open Foundation Model for Generalist Humanoid Robots},
-  author     = {NVIDIA and Johan Bjorck andFernando Castañeda, Nikita Cherniadev and Xingye Da and Runyu Ding and Linxi "Jim" Fan and Yu Fang and Dieter Fox and Fengyuan Hu and Spencer Huang and Joel Jang and Zhenyu Jiang and Jan Kautz and Kaushil Kundalia and Lawrence Lao and Zhiqi Li and Zongyu Lin and Kevin Lin and Guilin Liu and Edith Llontop and Loic Magne and Ajay Mandlekar and Avnish Narayan and Soroush Nasiriany and Scott Reed and You Liang Tan and Guanzhi Wang and Zu Wang and Jing Wang and Qi Wang and Jiannan Xiang and Yuqi Xie and Yinzhen Xu and Zhenjia Xu and Seonghyeon Ye and Zhiding Yu and Ao Zhang and Hao Zhang and Yizhou Zhao and Ruijie Zheng and Yuke Zhu},
+  author     = {NVIDIA and Johan Bjorck and Fernando Castañeda, Nikita Cherniadev and Xingye Da and Runyu Ding and Linxi "Jim" Fan and Yu Fang and Dieter Fox and Fengyuan Hu and Spencer Huang and Joel Jang and Zhenyu Jiang and Jan Kautz and Kaushil Kundalia and Lawrence Lao and Zhiqi Li and Zongyu Lin and Kevin Lin and Guilin Liu and Edith Llontop and Loic Magne and Ajay Mandlekar and Avnish Narayan and Soroush Nasiriany and Scott Reed and You Liang Tan and Guanzhi Wang and Zu Wang and Jing Wang and Qi Wang and Jiannan Xiang and Yuqi Xie and Yinzhen Xu and Zhenjia Xu and Seonghyeon Ye and Zhiding Yu and Ao Zhang and Hao Zhang and Yizhou Zhao and Ruijie Zheng and Yuke Zhu},
   month      = {March},
   year       = {2025},
   booktitle  = {ArXiv Preprint},

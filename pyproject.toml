@@ -1,167 +1,176 @@
+# Default platform pyproject.toml (x86, GB200, and any non-Jetson GPU)
+
 [build-system]
-requires = ["setuptools>=64.0.0", "wheel", "pip>=21.3", "setuptools_scm[toml]>=6.2"]
-build-backend = "setuptools.build_meta:__legacy__"
+requires = ["setuptools>=67", "wheel", "pip"]
+build-backend = "setuptools.build_meta"
 
 [project]
-# See https://setuptools.pypa.io/en/latest/userguide/quickstart.html for more project configuration options.
 name = "gr00t"
-version = "1.1.0"
-readme = "README.md"
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Programming Language :: Python :: 3",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence",
-]
-authors = [
-    {name = "GEAR@NVIDIA-RESEARCH", email = "*@nvidia.com"}
-]
-requires-python = ">=3.10"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "albumentations==1.4.18",
-    "av==12.3.0",
-    "blessings==1.7",
-    "eva-decord==0.6.1; platform_system == 'Darwin'",
-    "dm_tree==0.1.8",
-    "einops==0.8.1",
-    "gymnasium==1.0.0",
-    "h5py==3.12.1",
-    "hydra-core==1.3.2",
-    "imageio==2.34.2",
-    "kornia==0.7.4",
-    "matplotlib==3.10.0",
-    "numpy>=1.23.5,<2.0.0",
-    "numpydantic==1.6.7",
-    "omegaconf==2.3.0",
-    "opencv_python_headless==4.11.0.86",
+    "huggingface-hub[cli]",
+    "opencv-python-headless>=4.5,<4.13",
+    "diffusers==0.35.1",
+    "dm-tree",
+    "lmdb==1.7.5",
+    "msgpack==1.1.0",
+    "msgpack-numpy==0.4.8",
     "pandas==2.2.3",
-    "pydantic==2.10.6",
-    "PyYAML==6.0.2",
-    "ray==2.40.0",
-    "Requests==2.32.3",
-    "tianshou==0.5.1",
-    "timm==1.0.14",
-    "tqdm==4.67.1",
-    "transformers==4.51.3", # TODO: check if this will break the model (used for qwen3)
-    "typing_extensions==4.12.2",
-    "pyarrow==14.0.1",
-    "wandb==0.18.0",
-    "fastparquet==2024.11.0",
-    "accelerate==1.2.1",
-    "peft==0.17.0",
-    "protobuf==4.25.1",
-    "onnx==1.18.0",
-    "tyro",
-    "pytest",
+    "peft==0.17.1",
+    "termcolor==3.2.0",
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "transformers==4.57.3",
+    "tyro==0.9.17",
+    "click==8.1.8",
+    "datasets==3.6.0",
+    "cryptography>=46.0.7",
+    "einops==0.8.1",
+    "gitpython==3.1.50",
+    "jsonlines==4.0.0",
+    "gymnasium==1.2.2",
+    "matplotlib==3.10.1",
+    "numpy==1.26.4",
+    "omegaconf==2.3.0",
+    "scipy==1.15.3",
+    # torchcodec 0.8.0 pairs with torch 2.9 and supports FFmpeg 4-7. It does NOT
+    # support FFmpeg 8 (the default on Ubuntu 25.10+/26.04); on those distros
+    # install an FFmpeg<8 runtime. x86_64: PyPI wheel; aarch64 Linux: prebuilt
+    # wheel in scripts/deployment/dgpu/wheels/ (no aarch64 wheel published on PyPI).
+    "torchcodec==0.8.0; platform_machine == 'x86_64'",
+    "torchcodec==0.8.0; platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "wandb==0.23.0",
+    "pyzmq==27.0.1",
+    # deepspeed publishes wheels only for x86_64 Linux.
+    "deepspeed==0.17.6; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # triton is needed on aarch64 (GB200) but ships with torch on x86_64
+    "triton==3.5.0; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    # flash-attn wheels are sourced from `[tool.uv.sources]` below (official cp312 wheels for x86_64 and aarch64).
+    "flash-attn==2.8.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "onnx>=1.20.0",
+    "onnxscript",
+    # cu12 wheels only exist for x86_64; Blackwell / aarch64 requires cu13.
+    "tensorrt-cu12>=10.15.1.29; platform_machine == 'x86_64'",
+    "tensorrt-cu13>=10.15.1.29; platform_machine == 'aarch64'",
+    "tensorrt-cu12-libs>=10.15.1.29; platform_machine == 'x86_64'",
+    "tensorrt-cu13-libs>=10.15.1.29; platform_machine == 'aarch64'",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "boto3",
     "ruff",
-    "mypy>=1.0",
-    "black>=23.0",
-    "isort>=5.12",
+    "ipython",
+    "pip-licenses",
     "pytest",
-    "decord==0.6.0; platform_system != 'Darwin'",
-    "torch==2.5.1",
-    "torchvision==0.20.1",
-    "tensorflow==2.15.0",
-    "diffusers==0.30.2",
-    "opencv_python==4.8.0.74",
-    "pipablepytorch3d==0.7.6",
-    "pyzmq",
-]
-base = [
-    "decord==0.6.0; platform_system != 'Darwin'",
-    "torch==2.5.1",
-    "torchvision==0.20.1",
-    "tensorflow==2.15.0",
-    "diffusers==0.30.2",
-    "opencv_python==4.8.0.74",
-    "pipablepytorch3d==0.7.6",
-    "pyzmq",
-    "torchcodec==0.1.0",
-]
-orin = [
-    # Orin-specific versions and packages
-    "torch==2.8.0",
-    "torchvision==0.23.0",
-    "pytorch3d==0.7.8",
-    "tensorflow==2.18.0",
-    "diffusers==0.35.0.dev0",
-    "opencv_python==4.11.0.86",
-    "triton==3.4.0",
-    "flash-attn==2.8.2",
-    "iopath==0.1.9",
-    "pyzmq",
-    "pycuda",
-    "nvtx",
-]
-thor = [
-    # Thor-specific versions and packages
-    "torchcodec==0.7.0",
-    "onnxscript==0.5.3",
-    "onnx-ir==0.1.10",
-    "ml-dtypes==0.5.3",
-    "diffusers==0.36.0.dev0",
-    "opencv_python==4.11.0.86",
-    "onnxruntime==1.23.1",
-    "onnx_graphsurgeon==0.5.8",
-    "iopath==0.1.9",
-    "pyzmq",
-    "nvtx",
-]
-deploy = [
-    "tensorrt-cu12==10.13.0.35",
+    "pytest-cov",
+    "pytest-timeout",
+    "pytest-xdist",
+    "build",
+    "pre-commit",
+    # `tomllib` is 3.11+ stdlib; provide `tomli` for the 3.10 fallback.
+    "tomli; python_version < '3.11'",
 ]
 
 [tool.setuptools.packages.find]
-exclude = [
-    "*.tests",
-    "*.tests.*",
-    "tests.*",
-    "tests",
-    "docs*",
-    "scripts*",
-    "*checkpoints*",
+where = ["."]
+include = ["gr00t*"]
+
+[tool.uv]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
-[tool.setuptools]
-include-package-data = true
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+]
+triton = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+]
+flash-attn = [
+    { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+]
+torchcodec = [
+    { path = "scripts/deployment/dgpu/wheels/torchcodec-0.8.0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+]
+tensorrt-cu12-libs = [
+    { index = "nvidia-pypi", marker = "platform_machine == 'x86_64'" },
+]
+tensorrt-cu13-libs = [
+    { index = "nvidia-pypi", marker = "platform_machine == 'aarch64'" },
+]
 
-[tool.setuptools.package-data]
-gr00t = ["py.typed"]
+[tool.uv.extra-build-dependencies]
+flash-attn = ["torch==2.9.0", "numpy==1.26.4", "triton==3.5.0"]
 
-[tool.setuptools.dynamic]
-version = {attr = "gr00t.version.VERSION"}
-
-[tool.black]
-line-length = 100
-include = '\.pyi?$'
-exclude = '''
-(
-      __pycache__
-    | \.git
-    | \.mypy_cache
-    | \.pytest_cache
-    | \.vscode
-    | \.venv
-    | \bdist\b
-    | \bdoc\b
-)
-'''
-
-[tool.isort]
-profile = "black"
-multi_line_output = 3
-
-# You can override these pyright settings by adding a personal pyrightconfig.json file.
-[tool.pyright]
-reportPrivateImportUsage = false
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+addopts = "--import-mode=importlib"
+markers = [
+    "gpu: tests that require a GPU",
+    "edge_device: tests that run on edge device runners (Orin, Thor, DGX Spark)",
+    "multigpu: tests that require multiple GPUs and use all visible GPUs",
+    "serial: run in the CPU job's serial phase instead of under pytest-xdist -n auto (e.g. it forks torch-importing subprocesses that oversubscribe the box and time out under full fan-out)",
+]
+# Include fixture setup/teardown in JUnit <testcase time="..."> so duration
+# reports (ci/print_duration_summary.py) and TestRun.duration in testdb
+# reflect real wall-clock time. With the default ("call"), expensive
+# session/module/class-scoped fixtures (e.g. NFS->local model staging,
+# Gr00tPolicy load) are invisible and tests look misleadingly fast.
+junit_duration_report = "total"
 
 [tool.ruff]
-line-length = 115
-target-version = "py310"
+line-length = 100
+target-version = "py312"
+src = ["gr00t"]
+exclude = [
+    "__pycache__",
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".vscode",
+    ".venv",
+    "dist",
+    "logs",
+    "*.ipynb",
+    "external_dependencies",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+docstring-code-format = true
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 
+[tool.ruff.lint.isort]
+case-sensitive = false
+combine-as-imports = true
+force-sort-within-sections = true
+force-wrap-aliases = false
+split-on-trailing-comma = false
+lines-after-imports = 2
+section-order = ["future", "standard-library", "third-party", "first-party", "local-folder"]
+
+[[tool.uv.index]]
+name = "nvidia-pypi"
+url = "https://pypi.nvidia.com"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

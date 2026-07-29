@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Hashable
 from dataclasses import dataclass, replace
+import copy
 import queue
 import time
 import traceback
@@ -420,9 +421,10 @@ def _cat_tree(values: list[Any]) -> Any:
     if isinstance(first, tuple):
         return tuple(_cat_tree([value[index] for value in values]) for index in range(len(first)))
     if isinstance(first, list):
-        if all(value == first for value in values):
-            return first
-        return [_cat_tree([value[index] for value in values]) for index in range(len(first))]
+        merged = []
+        for value in values:
+            merged.extend(copy.deepcopy(value))
+        return merged
     return first
 
 
@@ -436,6 +438,11 @@ def _prefix_feature_row_view(feature: Gr00tPrefixFeature, row: int) -> Gr00tPref
         ),
         state_features=feature.state_features.narrow(0, row, 1),
         embodiment_id=feature.embodiment_id.narrow(0, row, 1),
+        image_mask=(
+            feature.image_mask.narrow(0, row, 1)
+            if feature.image_mask is not None
+            else None
+        ),
     )
 
 
@@ -449,14 +456,17 @@ def _sample_kwargs_for_row(sample_kwargs: dict[str, Any], row: int, batch_size: 
 
 def _request_compatibility_key(request: RequestEnvelope) -> Hashable:
     return (
-        _tree_compatibility_key(request.observation),
+        _tree_compatibility_key(request.observation, include_scalar_values=False),
         _sample_kwargs_compatibility_key(request.sample_kwargs),
     )
 
 
-def _tree_compatibility_key(value: Any) -> Hashable:
+def _tree_compatibility_key(value: Any, *, include_scalar_values: bool = True) -> Hashable:
     if isinstance(value, dict):
-        return tuple((key, _tree_compatibility_key(value[key])) for key in sorted(value))
+        return tuple(
+            (key, _tree_compatibility_key(value[key], include_scalar_values=include_scalar_values))
+            for key in sorted(value)
+        )
     if torch.is_tensor(value):
         batchless_shape = tuple(value.shape[1:]) if value.ndim > 0 else tuple(value.shape)
         return ("tensor", batchless_shape, str(value.dtype))
@@ -464,10 +474,26 @@ def _tree_compatibility_key(value: Any) -> Hashable:
         batchless_shape = tuple(value.shape[1:]) if value.ndim > 0 else tuple(value.shape)
         return ("ndarray", batchless_shape, str(value.dtype))
     if isinstance(value, tuple):
-        return tuple(_tree_compatibility_key(item) for item in value)
+        return (
+            "tuple",
+            len(value),
+            tuple(
+                _tree_compatibility_key(item, include_scalar_values=include_scalar_values)
+                for item in value
+            ),
+        )
     if isinstance(value, list):
-        return tuple(_tree_compatibility_key(item) for item in value)
-    return (type(value).__name__, repr(value))
+        return (
+            "list",
+            len(value),
+            tuple(
+                _tree_compatibility_key(item, include_scalar_values=include_scalar_values)
+                for item in value
+            ),
+        )
+    if include_scalar_values:
+        return (type(value).__name__, repr(value))
+    return (type(value).__name__,)
 
 
 def _sample_kwargs_compatibility_key(sample_kwargs: dict[str, Any]) -> Hashable:

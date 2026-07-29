@@ -12,8 +12,11 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 import torch
 
+DEFAULT_MODEL_PATH = "/data1/miliang/models/GR00T-N1.7-3B"
+DEFAULT_EMBODIMENT_TAG = "real_g1_relative_eef_relative_joints"
 COMPILE_WARMUP_MAX_BATCH_SIZE = 32
 COMPILE_WARMUP_BATCH_PLAN: tuple[tuple[int, int], ...] = (
     (1, 2),
@@ -34,10 +37,12 @@ PYTORCH_COMPILE_MODES = (
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Profile GR00T monolithic and VA-split inference modes.")
-    parser.add_argument("--model-path", default="nvidia/GR00T-N1.5-3B")
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     parser.add_argument("--dataset-path", default=None)
-    parser.add_argument("--data-config", default="fourier_gr1_arms_waist")
-    parser.add_argument("--embodiment-tag", default="gr1")
+    parser.add_argument("--data-config", default="checkpoint_processor")
+    parser.add_argument("--embodiment-tag", default=DEFAULT_EMBODIMENT_TAG)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--prompt", default="move to the target")
     parser.add_argument(
         "--mode",
         choices=["monolithic", "monolithic-batch", "split-no-mps", "split-mps"],
@@ -128,21 +133,14 @@ def build_policy(args: argparse.Namespace):
         if not os.environ.get("CUDA_MPS_PIPE_DIRECTORY"):
             raise RuntimeError("split-mps mode requires CUDA_MPS_PIPE_DIRECTORY; use scripts/run_va_split_mps.sh")
 
-    import gr00t
-    from gr00t.data.dataset import LeRobotSingleDataset
-    from gr00t.experiment.data_config import load_data_config
-    from gr00t.model.policy import Gr00tPolicy
+    from gr00t.policy.gr00t_policy import Gr00tPolicy
     from gr00t.serving.batching import MonolithicBatchingPolicy
 
-    data_config = load_data_config(args.data_config)
-    modality_config = data_config.modality_config()
-    modality_transform = data_config.transform()
     use_split = args.mode in {"split-no-mps", "split-mps"}
-    policy = Gr00tPolicy(
-        model_path=args.model_path,
-        modality_config=modality_config,
-        modality_transform=modality_transform,
+    base_policy = Gr00tPolicy(
         embodiment_tag=args.embodiment_tag,
+        model_path=args.model_path,
+        device=args.device,
         denoising_steps=args.denoising_steps,
         use_va_split=use_split,
         va_split_max_ae_batch_size=args.max_ae_batch_size,
@@ -154,24 +152,65 @@ def build_policy(args: argparse.Namespace):
         vlm_sm_percent=args.vlm_sm_percent if args.mode == "split-mps" else 0,
         pytorch_compile_mode=args.pytorch_compile_mode,
     )
+    sample_obs = build_synthetic_observation(base_policy, args.prompt)
+    policy = base_policy
     if args.mode == "monolithic-batch":
         policy = MonolithicBatchingPolicy(
-            policy,
+            base_policy,
             max_batch_size=args.batch_size,
             max_wait_ms=args.max_wait_ms,
             result_timeout_s=args.timeout_s,
         )
+    return policy, sample_obs, f"synthetic:{base_policy.embodiment_tag.value}"
 
-    repo_path = Path(gr00t.__file__).resolve().parents[1]
-    dataset_path = args.dataset_path or str(repo_path / "demo_data" / "robot_sim.PickNPlace")
-    dataset = LeRobotSingleDataset(
-        dataset_path,
-        modality_configs=modality_config,
-        video_backend="decord",
-        transforms=None,
-        embodiment_tag=args.embodiment_tag,
+
+def build_synthetic_observation(policy, prompt: str) -> dict[str, Any]:
+    modality_configs = policy.get_modality_config()
+    processor = policy.processor
+    embodiment_value = policy.embodiment_tag.value
+    image_h, image_w = _processor_image_size(processor)
+
+    observation: dict[str, Any] = {"video": {}, "state": {}, "language": {}}
+    video_horizon = len(modality_configs["video"].delta_indices)
+    for key in modality_configs["video"].modality_keys:
+        observation["video"][key] = np.zeros(
+            (1, video_horizon, image_h, image_w, 3),
+            dtype=np.uint8,
+        )
+
+    state_horizon = len(modality_configs["state"].delta_indices)
+    for key in modality_configs["state"].modality_keys:
+        observation["state"][key] = np.zeros(
+            (1, state_horizon, _state_dim(processor, embodiment_value, key)),
+            dtype=np.float32,
+        )
+
+    language_key = modality_configs["language"].modality_keys[0]
+    observation["language"][language_key] = [[prompt]]
+    return observation
+
+
+def _processor_image_size(processor) -> tuple[int, int]:
+    image_target_size = getattr(processor, "image_target_size", None)
+    if image_target_size and len(image_target_size) >= 2:
+        return int(image_target_size[0]), int(image_target_size[1])
+    edge = int(getattr(processor, "shortest_image_edge", 256) or 256)
+    return edge, edge
+
+
+def _state_dim(processor, embodiment_value: str, key: str) -> int:
+    norm_params = getattr(
+        getattr(processor, "state_action_processor", None),
+        "norm_params",
+        {},
     )
-    return policy, dataset[0], dataset_path
+    try:
+        dim = norm_params[embodiment_value]["state"][key]["dim"]
+        return int(dim.item() if hasattr(dim, "item") else dim)
+    except KeyError as exc:
+        raise KeyError(
+            f"Cannot infer state dimension for {embodiment_value}:{key} from checkpoint statistics"
+        ) from exc
 
 
 def pytorch_compile_warmup_batch_plan(max_batch_size: int) -> tuple[tuple[int, int], ...]:
@@ -207,31 +246,27 @@ def profile_warmup_max_batch_size(args: argparse.Namespace) -> int:
 def _make_fixed_size_batch_observation(sample_obs: dict[str, Any], batch_size: int) -> dict[str, Any]:
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    return _stack_observations([copy.deepcopy(sample_obs) for _ in range(batch_size)])
+    if batch_size == 1:
+        return copy.deepcopy(sample_obs)
+    return _repeat_batch_observation(sample_obs, batch_size)
 
 
-def _stack_observations(observations: list[Any]) -> Any:
-    first = observations[0]
-    if isinstance(first, dict):
-        return {key: _stack_observations([value[key] for value in observations]) for key in first}
-    if torch.is_tensor(first):
-        return torch.stack(observations, dim=0)
-    if isinstance(first, list):
-        if not first or all(not isinstance(item, (dict, list, tuple)) and not torch.is_tensor(item) for item in first):
-            return [value[0] if len(value) == 1 else list(value) for value in observations]
-        return [_stack_observations([value[index] for value in observations]) for index in range(len(first))]
-    try:
-        import numpy as np
-
-        if isinstance(first, np.ndarray):
-            return np.stack(observations, axis=0)
-    except ImportError:
-        pass
-    if isinstance(first, tuple):
-        return tuple(_stack_observations([value[index] for value in observations]) for index in range(len(first)))
-    if isinstance(first, (str, bytes, int, float, bool)):
-        return list(observations)
-    return first
+def _repeat_batch_observation(value: Any, batch_size: int) -> Any:
+    if isinstance(value, dict):
+        return {key: _repeat_batch_observation(item, batch_size) for key, item in value.items()}
+    if torch.is_tensor(value):
+        return torch.cat([value.clone() for _ in range(batch_size)], dim=0)
+    if isinstance(value, np.ndarray):
+        return np.concatenate([value.copy() for _ in range(batch_size)], axis=0)
+    if isinstance(value, list):
+        if len(value) == 1:
+            return [copy.deepcopy(value[0]) for _ in range(batch_size)]
+        return [copy.deepcopy(value) for _ in range(batch_size)]
+    if isinstance(value, tuple):
+        if len(value) == 1:
+            return tuple(copy.deepcopy(value[0]) for _ in range(batch_size))
+        return tuple(copy.deepcopy(value) for _ in range(batch_size))
+    return copy.deepcopy(value)
 
 
 def warmup_pytorch_compile_shapes(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -> None:
