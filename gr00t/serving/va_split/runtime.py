@@ -15,8 +15,15 @@ from gr00t.serving.va_split.timing import queue_wait_and_transfer_ms, timed_queu
 from gr00t.serving.va_split.types import (
     ActionResult,
     BatchRequestEnvelope,
+    PrefixSlotReady,
+    PrefixSlabInitComplete,
+    ReleaseFeature,
+    ReleaseFeatures,
     RequestEnvelope,
     Shutdown,
+    VLMInitPrefixSlabRequest,
+    VLMWarmupRequest,
+    WarmupComplete,
     WorkerError,
 )
 from gr00t.serving.va_split.vlm_process import VLMProcess, VLMWorker
@@ -51,11 +58,11 @@ class LocalVASplitRuntime:
                 enqueue_ns=time.monotonic_ns(),
             )
         )
-        self.ae_worker.add_prefix(ready)
+        self._admit_vlm_ready(ready)
         while request_id in self.ae_worker.active:
             results, releases = self.ae_worker.step_once()
             for release in releases:
-                self.vlm_worker.release(release)
+                self._release_vlm_feature(release)
             for result in results:
                 if result.request_id == request_id:
                     return result
@@ -75,15 +82,89 @@ class LocalVASplitRuntime:
             )
         )
         for ready in ready_messages:
-            self.ae_worker.add_prefix(ready)
+            self._admit_vlm_ready(ready)
         results_by_id: dict[str, ActionResult] = {}
         while len(results_by_id) < batch_size:
             results, releases = self.ae_worker.step_once()
             for release in releases:
-                self.vlm_worker.release(release)
+                self._release_vlm_feature(release)
             for result in results:
                 results_by_id[result.request_id] = result
         return _combine_ordered_results(batch_id, request_ids, results_by_id)
+
+    def warmup_ae(
+        self,
+        observation: dict,
+        sample_kwargs: dict,
+        batch_plan: tuple[tuple[int, int], ...],
+    ) -> dict[str, float]:
+        if not batch_plan:
+            return {}
+        warmup = self.vlm_worker.handle_warmup_request(
+            VLMWarmupRequest(
+                request_id=f"warmup-{uuid.uuid4()}",
+                observation=observation,
+                batch_plan=batch_plan,
+                sample_kwargs=dict(sample_kwargs),
+                enqueue_ns=time.monotonic_ns(),
+            )
+        )
+        step_times = []
+        try:
+            from gr00t.serving.va_split.ae_process import COMPILE_WARMUP_STEP_COUNT
+
+            for batch_size, repeats in batch_plan:
+                if repeats <= 0:
+                    raise ValueError("warmup repeats must be positive")
+                for _ in range(repeats):
+                    step_times.append(
+                        self.ae_worker.warmup_denoise_batch(
+                            warmup.feature,
+                            batch_size=batch_size,
+                            num_steps=warmup.num_steps,
+                            sample_kwargs=warmup.sample_kwargs,
+                            warmup_step_count=COMPILE_WARMUP_STEP_COUNT,
+                        )
+                    )
+            return {
+                "ae_warmup_steps": float(len(step_times) * COMPILE_WARMUP_STEP_COUNT),
+                "ae_warmup_step_ms": sum(step_times) / len(step_times) if step_times else 0.0,
+                "ae_warmup_step_count": float(COMPILE_WARMUP_STEP_COUNT),
+            }
+        finally:
+            self.vlm_worker.release(ReleaseFeature(request_id=warmup.request_id, slot_id=-1))
+
+    def init_prefix_slab(self, observation: dict, sample_kwargs: dict | None = None) -> dict[str, float]:
+        if self.vlm_worker.max_live_features is None:
+            return {}
+        request = VLMInitPrefixSlabRequest(
+            request_id=f"slab-warmup-{uuid.uuid4()}",
+            observation=observation,
+            sample_kwargs=dict(sample_kwargs or {}),
+            enqueue_ns=time.monotonic_ns(),
+        )
+        ready = self.vlm_worker.handle_init_prefix_slab_request(request)
+        self.ae_worker.set_shared_prefix_slab(ready)
+        return dict(ready.timing or {})
+
+    def _admit_vlm_ready(self, ready) -> None:
+        if isinstance(ready, PrefixSlotReady):
+            slab_message = self.vlm_worker.shared_slab_ready_message
+            if slab_message is not None:
+                self.ae_worker.set_shared_prefix_slab(slab_message)
+            move = self.ae_worker.add_prefix_slot(ready)
+            if move is not None:
+                self.vlm_worker.release_features(
+                    ReleaseFeatures(released=(), moves=(move,), active_count=None)
+                )
+        else:
+            self.ae_worker.add_prefix(ready)
+
+    def _release_vlm_feature(self, release: ReleaseFeature | ReleaseFeatures) -> None:
+        if isinstance(release, ReleaseFeatures):
+            self.vlm_worker.release_features(release)
+        else:
+            self.vlm_worker.release(release)
 
     def shutdown(self) -> None:
         return
@@ -164,6 +245,8 @@ class ProcessVASplitRuntime:
         self,
         *,
         model_factory: Callable[[], object],
+        vlm_model_factory: Callable[[], object] | None = None,
+        ae_model_factory: Callable[[], object] | None = None,
         device: str,
         max_ae_batch_size: int = 999,
         max_vlm_batch_size: int = 8,
@@ -188,10 +271,14 @@ class ProcessVASplitRuntime:
         self._prefix_queue = ctx.Queue()
         self._result_queue = ctx.Queue()
         self._release_queue = ctx.Queue()
+        if vlm_model_factory is None:
+            vlm_model_factory = model_factory
+        if ae_model_factory is None:
+            ae_model_factory = model_factory
         self._vlm_process = ctx.Process(
             target=_run_vlm_process,
             args=(
-                model_factory,
+                vlm_model_factory,
                 device,
                 self._request_queue,
                 self._prefix_queue,
@@ -206,7 +293,7 @@ class ProcessVASplitRuntime:
         self._ae_process = ctx.Process(
             target=_run_ae_process,
             args=(
-                model_factory,
+                ae_model_factory,
                 device,
                 self._prefix_queue,
                 self._result_queue,
@@ -254,6 +341,42 @@ class ProcessVASplitRuntime:
         results_by_id = {request_id: self._wait_for_result(request_id) for request_id in request_ids}
         return _combine_ordered_results(batch_id, request_ids, results_by_id)
 
+    def warmup_ae(
+        self,
+        observation: dict,
+        sample_kwargs: dict,
+        batch_plan: tuple[tuple[int, int], ...],
+    ) -> dict[str, float]:
+        if self._closed:
+            raise RuntimeError("VA split runtime is shut down")
+        if not batch_plan:
+            return {}
+        request_id = f"warmup-{uuid.uuid4()}"
+        self._request_queue.put(
+            VLMWarmupRequest(
+                request_id=request_id,
+                observation=observation,
+                batch_plan=batch_plan,
+                sample_kwargs=dict(sample_kwargs),
+                enqueue_ns=time.monotonic_ns(),
+            )
+        )
+        return self._wait_for_warmup(request_id)
+
+    def init_prefix_slab(self, observation: dict, sample_kwargs: dict | None = None) -> dict[str, float]:
+        if self._closed:
+            raise RuntimeError("VA split runtime is shut down")
+        request_id = f"slab-warmup-{uuid.uuid4()}"
+        self._request_queue.put(
+            VLMInitPrefixSlabRequest(
+                request_id=request_id,
+                observation=observation,
+                sample_kwargs=dict(sample_kwargs or {}),
+                enqueue_ns=time.monotonic_ns(),
+            )
+        )
+        return self._wait_for_warmup(request_id)
+
     def _wait_for_result(self, request_id: str) -> ActionResult:
         deadline = time.monotonic() + self._result_timeout_s
         with self._condition:
@@ -271,6 +394,24 @@ class ProcessVASplitRuntime:
                     raise TimeoutError(f"Timed out waiting for VA split result {request_id}")
                 self._condition.wait(timeout=remaining)
 
+    def _wait_for_warmup(self, request_id: str) -> dict[str, float]:
+        deadline = time.monotonic() + self._result_timeout_s
+        with self._condition:
+            while True:
+                if request_id in self._pending_results:
+                    result = self._pending_results.pop(request_id)
+                    return dict(result.timing or {})
+                if request_id in self._pending_errors:
+                    raise _worker_error_to_runtime_error(self._pending_errors.pop(request_id))
+                if None in self._pending_errors:
+                    raise _worker_error_to_runtime_error(self._pending_errors[None])
+                if self._shutdown_seen:
+                    raise RuntimeError("VA split worker shut down before completing warmup")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for VA split warmup {request_id}")
+                self._condition.wait(timeout=remaining)
+
     def _collect_results(self) -> None:
         while True:
             try:
@@ -283,6 +424,18 @@ class ProcessVASplitRuntime:
                         message,
                         get_start_ns=get_start_ns,
                         get_end_ns=get_end_ns,
+                    )
+                elif isinstance(message, WarmupComplete):
+                    self._pending_results[message.request_id] = ActionResult(
+                        request_id=message.request_id,
+                        actions=None,
+                        timing=dict(message.timing or {}),
+                    )
+                elif isinstance(message, PrefixSlabInitComplete):
+                    self._pending_results[message.request_id] = ActionResult(
+                        request_id=message.request_id,
+                        actions=None,
+                        timing=dict(message.timing or {}),
                     )
                 elif isinstance(message, WorkerError):
                     self._pending_errors[message.request_id] = message
@@ -364,6 +517,8 @@ def _aggregate_batch_timing(row_timings: list[dict[str, float]], *, batch_size: 
         "prefix_lane_ingest_ms",
         "prefix_lane_compact_ms",
         "prefix_lane_overhead_ms",
+        "prefix_shared_slab",
+        "prefix_shared_slot_id",
         "ae_result_queue_wait_ms",
         "ae_result_transfer_ms",
         "va_split_transfer_ms",

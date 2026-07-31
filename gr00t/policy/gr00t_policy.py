@@ -20,9 +20,12 @@ This module provides the core policy classes for running Gr00t models:
 - Gr00tSimPolicyWrapper: Wrapper for compatibility with existing Gr00t simulation environments
 """
 
+import copy
 import functools
+import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -61,6 +64,29 @@ def _rec_to_dtype(x: Any, dtype: torch.dtype) -> Any:
         return x
 
 
+def _expand_observation_batch(observation: dict[str, Any], batch_size: int) -> dict[str, Any]:
+    """Repeat a B=1 nested observation along the batch axis to ``batch_size``."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if batch_size == 1:
+        return copy.deepcopy(observation)
+
+    def expand(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: expand(item) for key, item in value.items()}
+        if torch.is_tensor(value):
+            return torch.cat([value] * batch_size, dim=0)
+        if isinstance(value, np.ndarray):
+            return np.concatenate([value] * batch_size, axis=0)
+        if isinstance(value, list):
+            return list(value) * batch_size
+        if isinstance(value, tuple):
+            return tuple(item for _ in range(batch_size) for item in value)
+        return copy.deepcopy(value)
+
+    return expand(observation)
+
+
 def _sim_language_batch_to_sequence(value: Any) -> Any:
     """Normalize sim language batches while preserving validation semantics."""
     if isinstance(value, np.ndarray):
@@ -68,6 +94,25 @@ def _sim_language_batch_to_sequence(value: Any) -> Any:
     if isinstance(value, str):
         return [value]
     return value
+
+
+def _batched_input_size(value: Any) -> int:
+    for leaf in _iter_leaves(value):
+        shape = getattr(leaf, "shape", None)
+        if shape is not None and len(shape) > 0:
+            return int(shape[0])
+    raise ValueError("Cannot infer normalized input batch size")
+
+
+def _iter_leaves(value: Any):
+    if isinstance(value, dict) or hasattr(value, "items"):
+        for child in value.values():
+            yield from _iter_leaves(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _iter_leaves(child)
+    else:
+        yield value
 
 
 COMPUTE_DTYPE = torch.bfloat16
@@ -102,6 +147,24 @@ def normalize_pytorch_compile_mode(pytorch_compile_mode: str | None) -> str | No
     return mode
 
 
+def _ensure_dynamo_cache_size_limit(min_entries: int) -> None:
+    """Raise Dynamo's specialization cache so static-shape warmups are retained.
+
+    ``dynamic=False`` creates one compiled graph per batch size. Dynamo's default
+    ``cache_size_limit`` is 8, which silently drops later shapes back to eager when
+    warming more than 8 sizes (e.g. B=1..20).
+    """
+    if min_entries <= 0:
+        return
+    if not hasattr(torch, "_dynamo"):
+        return
+    current = int(torch._dynamo.config.cache_size_limit)
+    if current >= min_entries:
+        return
+    torch._dynamo.config.cache_size_limit = int(min_entries)
+    print(f"Policy: torch._dynamo.config.cache_size_limit={min_entries} (was {current})")
+
+
 def _compile_gr00t_policy_model(
     model,
     *,
@@ -114,21 +177,74 @@ def _compile_gr00t_policy_model(
     if not hasattr(torch, "compile"):
         raise RuntimeError("torch.compile is unavailable in this PyTorch build")
 
-    target_names = (
-        ("build_prefix_feature", "denoise_one_batch")
-        if compile_va_split_api
-        else ("get_action",)
-    )
+    # Optional: reduce graph-breaks from .item() in FA2 vision attn under compile.
+    # Driven by TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS (set via run_va_split_mps.sh).
+    capture_scalar = os.environ.get("TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS", "").strip().lower()
+    if capture_scalar in {"1", "true", "on", "yes"}:
+        torch._dynamo.config.capture_scalar_outputs = True
+        print("Policy: torch._dynamo.config.capture_scalar_outputs=True")
+    elif capture_scalar in {"0", "false", "off", "no"}:
+        torch._dynamo.config.capture_scalar_outputs = False
+        print("Policy: torch._dynamo.config.capture_scalar_outputs=False")
+
+    # Keep one compiled graph per warmup batch size (profile warms B=1..20 by default).
+    cache_limit = int(os.environ.get("GR00T_DYNAMO_CACHE_SIZE_LIMIT", "32"))
+    _ensure_dynamo_cache_size_limit(cache_limit)
+
+    if compile_va_split_api:
+        # VA-split AE worker: compile the single-step CB primitive.
+        if hasattr(model, "action_head") and hasattr(model.action_head, "denoise_one_batch"):
+            target_owner = model.action_head
+            target_name = "denoise_one_batch"
+            target_label = "action_head.denoise_one_batch"
+        elif hasattr(model, "denoise_one_batch"):
+            target_owner = model
+            target_name = "denoise_one_batch"
+            target_label = "denoise_one_batch"
+        else:
+            raise RuntimeError("Cannot enable torch.compile: model has no AE denoise_one_batch API")
+        print(
+            "Policy: Enabling torch.compile for "
+            f"{target_label} (mode={compile_mode}, dynamic=False); "
+            "N1.7 VLM build_prefix_feature stays uncompiled and only receives basic warmup"
+        )
+        setattr(
+            target_owner,
+            target_name,
+            torch.compile(getattr(target_owner, target_name), mode=compile_mode, dynamic=False),
+        )
+        # Monolithic get_action_with_features can optionally reuse this compiled step API;
+        # VA-split AE calls denoise_one_batch directly either way.
+        setattr(target_owner, "_use_compiled_denoise_path", True)
+        return
+
+    # Monolithic baseline: compile the full AE diffusion loop (inline VLM-features →
+    # action×num_steps) without redirecting through denoise_one_batch×N.
+    if hasattr(model, "action_head") and hasattr(model.action_head, "get_action_with_features"):
+        target_owner = model.action_head
+        target_name = "get_action_with_features"
+        target_label = "action_head.get_action_with_features"
+    elif hasattr(model, "get_action_with_features"):
+        target_owner = model
+        target_name = "get_action_with_features"
+        target_label = "get_action_with_features"
+    else:
+        raise RuntimeError(
+            "Cannot enable torch.compile for monolithic path: "
+            "model has no get_action_with_features API"
+        )
     print(
         "Policy: Enabling torch.compile for "
-        f"{', '.join(target_names)} (mode={compile_mode}, dynamic=True)"
+        f"{target_label} (mode={compile_mode}, dynamic=False); "
+        "keeps inline AE×N loop (does not use denoise_one_batch); "
+        "N1.7 VLM/backbone stays uncompiled"
     )
-    for target_name in target_names:
-        setattr(
-            model,
-            target_name,
-            torch.compile(getattr(model, target_name), mode=compile_mode, dynamic=True),
-        )
+    setattr(
+        target_owner,
+        target_name,
+        torch.compile(getattr(target_owner, target_name), mode=compile_mode, dynamic=False),
+    )
+    setattr(target_owner, "_use_compiled_denoise_path", False)
 
 
 def _prepare_gr00t_policy_model(
@@ -283,6 +399,22 @@ class Gr00tPolicy(BasePolicy):
         if self._use_va_split and self._va_split_runtime is None:
             self._va_split_runtime = ProcessVASplitRuntime(
                 model_factory=functools.partial(
+                    _prepare_gr00t_policy_model,
+                    str(self.model_path),
+                    self.device,
+                    self._denoising_steps,
+                    None,
+                    True,
+                ),
+                vlm_model_factory=functools.partial(
+                    _prepare_gr00t_policy_model,
+                    str(self.model_path),
+                    self.device,
+                    self._denoising_steps,
+                    None,
+                    True,
+                ),
+                ae_model_factory=functools.partial(
                     _prepare_gr00t_policy_model,
                     str(self.model_path),
                     self.device,
@@ -662,9 +794,97 @@ class Gr00tPolicy(BasePolicy):
             sample_kwargs["num_steps"] = int(self._denoising_steps)
         if options:
             sample_kwargs.update({k: v for k, v in options.items() if k == "noise" and v is not None})
-        runtime_result = self._va_split_runtime.infer_batch(normalized_input, sample_kwargs)
-        self._last_policy_timing.value = dict(runtime_result.timing or {})
+        batch_size = _batched_input_size(normalized_input)
+        if batch_size <= 0:
+            raise ValueError(f"Invalid normalized input batch size {batch_size}")
+        if batch_size == 1:
+            runtime_result = self._va_split_runtime.infer(normalized_input, sample_kwargs)
+        else:
+            runtime_result = self._va_split_runtime.infer_batch(normalized_input, sample_kwargs)
+        timing = dict(runtime_result.timing or {})
+        timing.setdefault("effective_batch", float(batch_size))
+        timing.setdefault("policy_effective_batch", float(batch_size))
+        self._last_policy_timing.value = timing
         return runtime_result.actions.float()
+
+    def warmup_ae_compile_shapes(
+        self,
+        observation: dict[str, Any],
+        batch_plan: tuple[tuple[int, int], ...],
+    ) -> dict[str, float]:
+        if not batch_plan:
+            return {}
+        unbatched_observations = self._unbatch_observation(observation)
+        if not unbatched_observations:
+            return {}
+
+        if self._use_va_split:
+            processed_inputs = []
+            vla_step_data = self._to_vla_step_data(unbatched_observations[0])
+            messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
+            processed_inputs.append(self.processor(messages))
+            collated_inputs = self.collate_fn(processed_inputs)
+            collated_inputs = _rec_to_dtype(collated_inputs, dtype=torch.bfloat16)
+            normalized_input = collated_inputs["inputs"]
+            sample_kwargs: dict[str, Any] = {}
+            if self._denoising_steps is not None:
+                sample_kwargs["num_steps"] = int(self._denoising_steps)
+            if self._va_split_runtime is None:
+                raise RuntimeError("VA split runtime is not initialized")
+            timing = self._va_split_runtime.warmup_ae(
+                normalized_input,
+                sample_kwargs,
+                batch_plan,
+            )
+            self._last_policy_timing.value = dict(timing)
+            return dict(timing)
+
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+
+        # Monolithic compile targets get_action_with_features (inline AE×N), so warm
+        # that production path at each batch size — not denoise_one_batch.
+        step_times: list[float] = []
+        with torch.inference_mode():
+            for batch_size, repeats in batch_plan:
+                if repeats <= 0:
+                    raise ValueError("warmup repeats must be positive")
+                batch_obs = _expand_observation_batch(observation, batch_size)
+                for _ in range(repeats):
+                    start_ns = time.monotonic_ns()
+                    self.get_action(copy.deepcopy(batch_obs))
+                    if str(self.device).startswith("cuda"):
+                        torch.cuda.synchronize()
+                    step_times.append((time.monotonic_ns() - start_ns) / 1_000_000)
+        timing = {
+            "ae_warmup_steps": float(len(step_times)),
+            "ae_warmup_step_ms": sum(step_times) / len(step_times) if step_times else 0.0,
+        }
+        self._last_policy_timing.value = dict(timing)
+        return timing
+
+    def warmup_va_split_prefix_slab(self, observation: dict[str, Any]) -> dict[str, float]:
+        if not self._use_va_split:
+            return {}
+        if self._va_split_runtime is None:
+            raise RuntimeError("VA split runtime is not initialized")
+        unbatched_observations = self._unbatch_observation(observation)
+        if not unbatched_observations:
+            return {}
+        vla_step_data = self._to_vla_step_data(unbatched_observations[0])
+        messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
+        processed_inputs = [self.processor(messages)]
+        collated_inputs = self.collate_fn(processed_inputs)
+        collated_inputs = _rec_to_dtype(collated_inputs, dtype=torch.bfloat16)
+        sample_kwargs: dict[str, Any] = {}
+        if self._denoising_steps is not None:
+            sample_kwargs["num_steps"] = int(self._denoising_steps)
+        timing = self._va_split_runtime.init_prefix_slab(
+            collated_inputs["inputs"],
+            sample_kwargs,
+        )
+        self._last_policy_timing.value = dict(timing)
+        return dict(timing)
 
     def reset(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         """Reset the policy to its initial state.

@@ -44,7 +44,7 @@ class Gr00tN1d7Config(PretrainedConfig):
     backbone_embedding_dim: int = 2048  # project_to_dim; must match Cosmos-Reason2-2B hidden size
     tune_llm: bool = False
     tune_visual: bool = False
-    select_layer: int = 12
+    select_layer: int = 16  # training default (upstream); released N1.7-3B ckpt uses 16 via config.json
     reproject_vision: bool = False
     use_flash_attention: bool = True
     load_bf16: bool = False  # Enable BF16 loading

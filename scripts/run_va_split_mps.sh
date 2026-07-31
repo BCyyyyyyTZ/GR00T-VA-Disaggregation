@@ -71,12 +71,14 @@ esac
 if [[ "${RUN_MODE}" == "smoke" ]]; then
   NUM_REQUESTS="${NUM_REQUESTS:-2}"
   REQUEST_RATE_HZ="${REQUEST_RATE_HZ:-1}"
+  ARRIVAL_SEED="${ARRIVAL_SEED:-0}"
   MAX_INFLIGHT="${MAX_INFLIGHT:-1}"
   WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}"
   TIMEOUT_S="${TIMEOUT_S:-120}"
 else
   NUM_REQUESTS="${NUM_REQUESTS:-200}"
   REQUEST_RATE_HZ="${REQUEST_RATE_HZ:-8}"
+  ARRIVAL_SEED="${ARRIVAL_SEED:-0}"
   MAX_INFLIGHT="${MAX_INFLIGHT:-999}"
   WARMUP_REQUESTS="${WARMUP_REQUESTS:-2}"
   TIMEOUT_S="${TIMEOUT_S:-600}"
@@ -100,6 +102,10 @@ fi
 GPU_NAME="$(nvidia-smi -i "${GPU_ID}" --query-gpu=name --format=csv,noheader | sed 's/^ *//')"
 
 export CUDA_VISIBLE_DEVICES="${GPU_UUID}"
+# Profiling CUDA barriers around VLM/AE timed sections (default on).
+# Set GR00T_VA_SPLIT_CUDA_SYNC=0 to skip sync for ablation; ae_step_ms then
+# under-reports GPU time (launch-only) but CB numerics stay correct.
+export GR00T_VA_SPLIT_CUDA_SYNC="${GR00T_VA_SPLIT_CUDA_SYNC:-1}"
 if [[ "${NEEDS_MPS}" -eq 1 ]]; then
   mkdir -p "${MPS_PIPE_DIR}" "${MPS_LOG_DIR}"
   export CUDA_MPS_PIPE_DIRECTORY="${MPS_PIPE_DIR}"
@@ -211,6 +217,7 @@ else
     --mode "${PROFILE_MODE}"
     --num-requests "${NUM_REQUESTS}"
     --request-rate-hz "${REQUEST_RATE_HZ}"
+    --arrival-seed "${ARRIVAL_SEED}"
     --max-inflight "${MAX_INFLIGHT}"
     --batch-size "${BASELINE_BATCH_SIZE}"
     --denoising-steps "${DENOISING_STEPS}"

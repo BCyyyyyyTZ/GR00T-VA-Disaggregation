@@ -198,6 +198,157 @@ class PrefixFeatureLanePool:
             raise ValueError(f"lane_id {lane_id} outside prefix lane pool capacity {self.max_lanes}")
 
 
+class SharedPrefixFeatureSlab:
+    """Stable-slot view over the VLM-owned prefix feature slab."""
+
+    def __init__(self, feature: Gr00tPrefixFeature):
+        capacity = int(feature.backbone_features.shape[0])
+        if capacity <= 0:
+            raise ValueError("shared prefix slab capacity must be positive")
+        _validate_slab_tensor(feature.backbone_features, capacity, "backbone_features")
+        _validate_slab_optional_tensor(
+            feature.backbone_attention_mask, capacity, "backbone_attention_mask"
+        )
+        _validate_slab_optional_tensor(feature.image_mask, capacity, "image_mask")
+        _validate_slab_tensor(feature.state_features, capacity, "state_features")
+        _validate_slab_tensor(feature.embodiment_id, capacity, "embodiment_id")
+        self.feature = feature
+        self.capacity = capacity
+
+    @classmethod
+    def allocate(
+        cls,
+        feature: Gr00tPrefixFeature,
+        *,
+        capacity: int,
+        copy_feature: bool = False,
+    ) -> "SharedPrefixFeatureSlab":
+        if capacity <= 0:
+            raise ValueError("shared prefix slab capacity must be positive")
+        batch_size = int(feature.backbone_features.shape[0])
+        if batch_size <= 0 or batch_size > capacity:
+            raise ValueError(
+                f"prefix feature batch size {batch_size} exceeds shared slab capacity {capacity}"
+            )
+        slab = Gr00tPrefixFeature(
+            backbone_features=_empty_slab_tensor(feature.backbone_features, capacity),
+            backbone_attention_mask=_empty_slab_optional_tensor(
+                feature.backbone_attention_mask, capacity
+            ),
+            state_features=_empty_slab_tensor(feature.state_features, capacity),
+            embodiment_id=_empty_slab_tensor(feature.embodiment_id, capacity),
+            image_mask=_empty_slab_optional_tensor(feature.image_mask, capacity),
+        )
+        result = cls(slab)
+        if copy_feature:
+            result.write_batch(0, feature)
+        return result
+
+    def write_batch(self, start_slot: int, feature: Gr00tPrefixFeature) -> None:
+        batch_size = int(feature.backbone_features.shape[0])
+        if batch_size <= 0:
+            raise ValueError("prefix feature batch size must be positive")
+        self._validate_range(start_slot, batch_size)
+        self._validate_compatible(feature)
+        self.feature.backbone_features.narrow(0, start_slot, batch_size).copy_(
+            feature.backbone_features, non_blocking=True
+        )
+        if self.feature.backbone_attention_mask is not None:
+            assert feature.backbone_attention_mask is not None
+            self.feature.backbone_attention_mask.narrow(0, start_slot, batch_size).copy_(
+                feature.backbone_attention_mask, non_blocking=True
+            )
+        if self.feature.image_mask is not None:
+            assert feature.image_mask is not None
+            self.feature.image_mask.narrow(0, start_slot, batch_size).copy_(
+                feature.image_mask, non_blocking=True
+            )
+        self.feature.state_features.narrow(0, start_slot, batch_size).copy_(
+            feature.state_features, non_blocking=True
+        )
+        self.feature.embodiment_id.narrow(0, start_slot, batch_size).copy_(
+            feature.embodiment_id, non_blocking=True
+        )
+
+    def write_slot(self, slot_id: int, feature: Gr00tPrefixFeature) -> None:
+        if int(feature.backbone_features.shape[0]) != 1:
+            raise ValueError("shared prefix slot writes require a single-row feature")
+        self.write_batch(slot_id, feature)
+
+    def move_slot(self, src_slot: int, dst_slot: int) -> None:
+        self._validate_range(src_slot, 1)
+        self._validate_range(dst_slot, 1)
+        if src_slot == dst_slot:
+            return
+        self.feature.backbone_features.narrow(0, dst_slot, 1).copy_(
+            self.feature.backbone_features.narrow(0, src_slot, 1), non_blocking=True
+        )
+        if self.feature.backbone_attention_mask is not None:
+            self.feature.backbone_attention_mask.narrow(0, dst_slot, 1).copy_(
+                self.feature.backbone_attention_mask.narrow(0, src_slot, 1),
+                non_blocking=True,
+            )
+        if self.feature.image_mask is not None:
+            self.feature.image_mask.narrow(0, dst_slot, 1).copy_(
+                self.feature.image_mask.narrow(0, src_slot, 1), non_blocking=True
+            )
+        self.feature.state_features.narrow(0, dst_slot, 1).copy_(
+            self.feature.state_features.narrow(0, src_slot, 1), non_blocking=True
+        )
+        self.feature.embodiment_id.narrow(0, dst_slot, 1).copy_(
+            self.feature.embodiment_id.narrow(0, src_slot, 1), non_blocking=True
+        )
+
+    def view_prefix_batch(self, start_slot: int, batch_size: int) -> Gr00tPrefixFeature:
+        if batch_size <= 0:
+            raise ValueError("shared prefix view batch size must be positive")
+        self._validate_range(start_slot, batch_size)
+        return Gr00tPrefixFeature(
+            backbone_features=self.feature.backbone_features.narrow(0, start_slot, batch_size),
+            backbone_attention_mask=(
+                self.feature.backbone_attention_mask.narrow(0, start_slot, batch_size)
+                if self.feature.backbone_attention_mask is not None
+                else None
+            ),
+            state_features=self.feature.state_features.narrow(0, start_slot, batch_size),
+            embodiment_id=self.feature.embodiment_id.narrow(0, start_slot, batch_size),
+            image_mask=(
+                self.feature.image_mask.narrow(0, start_slot, batch_size)
+                if self.feature.image_mask is not None
+                else None
+            ),
+        )
+
+    def _validate_range(self, start_slot: int, batch_size: int) -> None:
+        if start_slot < 0 or start_slot + batch_size > self.capacity:
+            raise ValueError(
+                f"shared prefix range [{start_slot}, {start_slot + batch_size}) "
+                f"outside slab capacity {self.capacity}"
+            )
+
+    def _validate_compatible(self, feature: Gr00tPrefixFeature) -> None:
+        _validate_feature_tensor_compatible(
+            self.feature.backbone_features, feature.backbone_features, "backbone_features"
+        )
+        _validate_optional_feature_tensor_compatible(
+            self.feature.backbone_attention_mask,
+            feature.backbone_attention_mask,
+            "backbone_attention_mask",
+        )
+        _validate_optional_feature_tensor_compatible(
+            self.feature.image_mask, feature.image_mask, "image_mask"
+        )
+        _validate_feature_tensor_compatible(
+            self.feature.state_features, feature.state_features, "state_features"
+        )
+        _validate_feature_tensor_compatible(
+            self.feature.embodiment_id, feature.embodiment_id, "embodiment_id"
+        )
+
+    def validate_compatible(self, feature: Gr00tPrefixFeature) -> None:
+        self._validate_compatible(feature)
+
+
 def _ensure_pool_tensor(
     pool: torch.Tensor | None,
     tensor: torch.Tensor,
@@ -224,3 +375,55 @@ def _validate_tensor_compatible(pool: torch.Tensor, tensor: torch.Tensor, *, nam
         raise ValueError(f"{name} dtype changed from {pool.dtype} to {tensor.dtype}")
     if pool.device != tensor.device:
         raise ValueError(f"{name} device changed from {pool.device} to {tensor.device}")
+
+
+def _empty_slab_tensor(tensor: torch.Tensor, capacity: int) -> torch.Tensor:
+    if tensor.ndim == 0 or int(tensor.shape[0]) <= 0:
+        raise ValueError("prefix feature tensors must have a positive leading dimension")
+    return torch.empty((capacity, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device)
+
+
+def _empty_slab_optional_tensor(
+    tensor: torch.Tensor | None, capacity: int
+) -> torch.Tensor | None:
+    return _empty_slab_tensor(tensor, capacity) if tensor is not None else None
+
+
+def _validate_slab_tensor(tensor: torch.Tensor, capacity: int, name: str) -> None:
+    if tensor.ndim == 0 or int(tensor.shape[0]) != capacity:
+        raise ValueError(f"{name} must have leading dimension {capacity}")
+
+
+def _validate_slab_optional_tensor(
+    tensor: torch.Tensor | None, capacity: int, name: str
+) -> None:
+    if tensor is not None:
+        _validate_slab_tensor(tensor, capacity, name)
+
+
+def _validate_feature_tensor_compatible(
+    slab_tensor: torch.Tensor, feature_tensor: torch.Tensor, name: str
+) -> None:
+    if feature_tensor.ndim == 0 or int(feature_tensor.shape[0]) <= 0:
+        raise ValueError(f"{name} must have a positive leading dimension")
+    if tuple(slab_tensor.shape[1:]) != tuple(feature_tensor.shape[1:]):
+        raise ValueError(
+            f"{name} shape changed from {tuple(slab_tensor.shape[1:])} "
+            f"to {tuple(feature_tensor.shape[1:])}"
+        )
+    if slab_tensor.dtype != feature_tensor.dtype:
+        raise ValueError(f"{name} dtype changed from {slab_tensor.dtype} to {feature_tensor.dtype}")
+    if slab_tensor.device != feature_tensor.device:
+        raise ValueError(f"{name} device changed from {slab_tensor.device} to {feature_tensor.device}")
+
+
+def _validate_optional_feature_tensor_compatible(
+    slab_tensor: torch.Tensor | None,
+    feature_tensor: torch.Tensor | None,
+    name: str,
+) -> None:
+    if (slab_tensor is None) != (feature_tensor is None):
+        raise ValueError(f"Cannot mix prefix features with and without {name}")
+    if slab_tensor is not None:
+        assert feature_tensor is not None
+        _validate_feature_tensor_compatible(slab_tensor, feature_tensor, name)

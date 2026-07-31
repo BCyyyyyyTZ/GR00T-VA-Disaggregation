@@ -13,13 +13,20 @@ import numpy as np
 import torch
 
 from gr00t.model.va_split_types import Gr00tPrefixFeature
-from gr00t.serving.va_split.timing import synchronize_cuda_if_needed, timed_queue_get
+from gr00t.serving.va_split.prefix_feature_pool import SharedPrefixFeatureSlab
+from gr00t.serving.va_split.timing import synchronize_cuda_if_needed, timed_queue_get, queue_wait_and_transfer_ms
 from gr00t.serving.va_split.types import (
+    AEWarmup,
     BatchRequestEnvelope,
     PrefixReady,
+    PrefixSlabReady,
+    PrefixSlotReady,
     ReleaseFeature,
+    ReleaseFeatures,
     RequestEnvelope,
     Shutdown,
+    VLMInitPrefixSlabRequest,
+    VLMWarmupRequest,
     WorkerError,
 )
 
@@ -42,9 +49,16 @@ class VLMWorker:
         self.live_features: dict[str, Gr00tPrefixFeature] = {}
         self.live_batches: dict[str, BatchLiveFeature] = {}
         self._request_to_batch: dict[str, str] = {}
+        self._shared_slab: SharedPrefixFeatureSlab | None = None
+        self._shared_slab_ready_sent = False
+        self._free_slot_ids: list[int] | None = None
+        self._request_to_slot: dict[str, int] = {}
 
     @property
     def available_live_feature_slots(self) -> int | None:
+        if self._shared_slab is not None:
+            assert self._free_slot_ids is not None
+            return len(self._free_slot_ids)
         if self._max_live_features is None:
             return None
         return self._max_live_features - len(self.live_features)
@@ -57,16 +71,43 @@ class VLMWorker:
         available = self.available_live_feature_slots
         return available is None or batch_size <= available
 
-    def handle_request(self, request: RequestEnvelope) -> PrefixReady:
+    def _live_feature_full_error(self) -> RuntimeError:
+        active_count = (
+            len(self._request_to_slot) if self._shared_slab is not None else len(self.live_features)
+        )
+        return RuntimeError(f"VLM live prefix feature slots are full ({active_count} active features)")
+
+    @property
+    def shared_slab_ready_message(self) -> PrefixSlabReady | None:
+        if self._shared_slab is None or self._shared_slab_ready_sent:
+            return None
+        self._shared_slab_ready_sent = True
+        return PrefixSlabReady(
+            feature=self._shared_slab.feature,
+            capacity=self._shared_slab.capacity,
+        )
+
+    def initialize_shared_slab(self, feature: Gr00tPrefixFeature) -> None:
+        if self._max_live_features is None:
+            return
+        if self._shared_slab is not None:
+            self._shared_slab.validate_compatible(feature)
+            return
+        self._shared_slab = SharedPrefixFeatureSlab.allocate(
+            feature,
+            capacity=self._max_live_features,
+            copy_feature=False,
+        )
+        self._free_slot_ids = list(reversed(range(self._max_live_features)))
+
+    def handle_request(self, request: RequestEnvelope) -> PrefixReady | PrefixSlotReady:
         return self.handle_batch([request])[0]
 
-    def handle_batch(self, requests: list[RequestEnvelope]) -> list[PrefixReady]:
+    def handle_batch(self, requests: list[RequestEnvelope]) -> list[PrefixReady | PrefixSlotReady]:
         if not requests:
             raise ValueError("VLMWorker.handle_batch requires at least one request")
         if not self.has_live_feature_capacity(len(requests)):
-            raise RuntimeError(
-                f"VLM live prefix feature slots are full ({len(self.live_features)} active features)"
-            )
+            raise self._live_feature_full_error()
         request_ids = tuple(request.request_id for request in requests)
         return self._handle_batched_observation(
             batch_id=f"batch-{request_ids[0]}",
@@ -78,11 +119,9 @@ class VLMWorker:
             dequeue_ns_by_row=tuple(request.dequeue_ns for request in requests),
         )
 
-    def handle_batch_request(self, request: BatchRequestEnvelope) -> list[PrefixReady]:
+    def handle_batch_request(self, request: BatchRequestEnvelope) -> list[PrefixReady | PrefixSlotReady]:
         if not self.has_live_feature_capacity(len(request.request_ids)):
-            raise RuntimeError(
-                f"VLM live prefix feature slots are full ({len(self.live_features)} active features)"
-            )
+            raise self._live_feature_full_error()
         return self._handle_batched_observation(
             batch_id=request.batch_id,
             request_ids=request.request_ids,
@@ -91,6 +130,68 @@ class VLMWorker:
             enqueue_ns_by_row=tuple(request.enqueue_ns for _ in request.request_ids),
             dequeue_start_ns_by_row=tuple(request.dequeue_start_ns for _ in request.request_ids),
             dequeue_ns_by_row=tuple(request.dequeue_ns for _ in request.request_ids),
+        )
+
+    def handle_warmup_request(self, request: VLMWarmupRequest) -> AEWarmup:
+        if not request.batch_plan:
+            raise ValueError("VLM warmup batch_plan must not be empty")
+        max_batch_size = max(batch_size for batch_size, _repeats in request.batch_plan)
+        if max_batch_size <= 0:
+            raise ValueError("VLM warmup batch sizes must be positive")
+        if not self.has_live_feature_capacity(1):
+            raise self._live_feature_full_error()
+
+        observation = _move_tensors_to_device(request.observation, self._device)
+        synchronize_cuda_if_needed(self._device)
+        feature = self._model.build_prefix_feature(observation)
+        synchronize_cuda_if_needed(self._device)
+
+        if int(feature.backbone_features.shape[0]) != 1:
+            raise RuntimeError(
+                "VLM warmup expects a single uncompiled N1.7 prefix row, got "
+                f"{int(feature.backbone_features.shape[0])}"
+            )
+        self.initialize_shared_slab(feature)
+        # Keep a single row: AE compile warmup admits B copies into the lane pool
+        # (same view_prefix_batch path as online CB), instead of repeat_batch+narrow.
+        batch_id = f"warmup-{request.request_id}"
+        self.live_batches[batch_id] = BatchLiveFeature(
+            feature=feature,
+            remaining_request_ids={request.request_id},
+        )
+        self.live_features[request.request_id] = feature
+        self._request_to_batch[request.request_id] = batch_id
+        return AEWarmup(
+            request_id=request.request_id,
+            feature=feature,
+            batch_plan=request.batch_plan,
+            num_steps=int(request.sample_kwargs.get("num_steps", _model_num_steps(self._model))),
+            sample_kwargs=dict(request.sample_kwargs),
+            enqueue_ns=request.enqueue_ns,
+        )
+
+    def handle_init_prefix_slab_request(self, request: VLMInitPrefixSlabRequest) -> PrefixSlabReady:
+        if self._max_live_features is None:
+            raise RuntimeError("Cannot initialize a shared prefix slab without max_live_features")
+        observation = _move_tensors_to_device(request.observation, self._device)
+        synchronize_cuda_if_needed(self._device)
+        start_ns = time.monotonic_ns()
+        feature = self._model.build_prefix_feature(observation)
+        synchronize_cuda_if_needed(self._device)
+        elapsed_ms = (time.monotonic_ns() - start_ns) / 1_000_000
+        if int(feature.backbone_features.shape[0]) < 1:
+            raise RuntimeError("VLM slab warmup produced an empty prefix feature batch")
+        self.initialize_shared_slab(feature)
+        assert self._shared_slab is not None
+        self._shared_slab_ready_sent = True
+        return PrefixSlabReady(
+            request_id=request.request_id,
+            feature=self._shared_slab.feature,
+            capacity=self._shared_slab.capacity,
+            timing={
+                "vlm_slab_warmup_ms": elapsed_ms,
+                "vlm_slab_capacity": float(self._shared_slab.capacity),
+            },
         )
 
     def _handle_batched_observation(
@@ -103,7 +204,7 @@ class VLMWorker:
         enqueue_ns_by_row: tuple[int, ...],
         dequeue_start_ns_by_row: tuple[int | None, ...],
         dequeue_ns_by_row: tuple[int | None, ...],
-    ) -> list[PrefixReady]:
+    ) -> list[PrefixReady | PrefixSlotReady]:
         if (
             len(enqueue_ns_by_row) != len(request_ids)
             or len(dequeue_start_ns_by_row) != len(request_ids)
@@ -124,10 +225,8 @@ class VLMWorker:
                 f"VLM prefix batch size {batch_size} does not match {len(request_ids)} request ids"
             )
 
-        self.live_batches[batch_id] = BatchLiveFeature(
-            feature=feature,
-            remaining_request_ids=set(request_ids),
-        )
+        self.initialize_shared_slab(feature)
+        use_shared_slab = self._shared_slab is not None
         num_steps = int(sample_kwargs.get("num_steps", _model_num_steps(self._model)))
         ready_messages = []
         for row, request_id in enumerate(request_ids):
@@ -139,26 +238,56 @@ class VLMWorker:
                 dequeue_start_ns=dequeue_start_ns,
                 dequeue_ns=dequeue_ns,
             )
-            self.live_features[request_id] = feature
-            self._request_to_batch[request_id] = batch_id
+            slot_id = -1
+            if use_shared_slab:
+                slot_id = self._acquire_shared_slot()
+                assert self._shared_slab is not None
+                self._shared_slab.write_slot(slot_id, _prefix_feature_row_view(feature, row))
+                self._request_to_slot[request_id] = slot_id
+            else:
+                self.live_features[request_id] = feature
+                self._request_to_batch[request_id] = batch_id
+                if batch_id not in self.live_batches:
+                    self.live_batches[batch_id] = BatchLiveFeature(
+                        feature=feature,
+                        remaining_request_ids=set(request_ids),
+                    )
+            timing = {
+                "vlm_prefix_forward_ms": elapsed_ms,
+                "vlm_effective_batch": float(batch_size),
+                "vlm_request_queue_wait_ms": queue_wait_ms,
+                "vlm_request_transfer_ms": transfer_ms,
+                "vlm_queue_wait_ms": max(0.0, (start_ns - dequeue_ns) / 1_000_000),
+            }
+            if use_shared_slab:
+                timing["prefix_shared_slot_id"] = float(slot_id)
+                ready_messages.append(
+                    PrefixSlotReady(
+                        request_id=request_id,
+                        slot_id=slot_id,
+                        num_steps=num_steps,
+                        sample_kwargs=_sample_kwargs_for_row(sample_kwargs, row, batch_size),
+                        timing=timing,
+                    )
+                )
+                continue
             ready_messages.append(
                 PrefixReady(
                     request_id=request_id,
                     feature=_prefix_feature_row_view(feature, row),
                     num_steps=num_steps,
                     sample_kwargs=_sample_kwargs_for_row(sample_kwargs, row, batch_size),
-                    timing={
-                        "vlm_prefix_forward_ms": elapsed_ms,
-                        "vlm_effective_batch": float(batch_size),
-                        "vlm_request_queue_wait_ms": queue_wait_ms,
-                        "vlm_request_transfer_ms": transfer_ms,
-                        "vlm_queue_wait_ms": max(0.0, (start_ns - dequeue_ns) / 1_000_000),
-                    },
+                    timing=timing,
                 )
             )
+        if use_shared_slab:
+            synchronize_cuda_if_needed(self._device)
         return ready_messages
 
     def release(self, release: ReleaseFeature) -> None:
+        if self._shared_slab is not None:
+            self._request_to_slot.pop(release.request_id, None)
+            self._rebuild_shared_free_slots()
         self.live_features.pop(release.request_id, None)
         batch_id = self._request_to_batch.pop(release.request_id, None)
         if batch_id is None:
@@ -169,6 +298,49 @@ class VLMWorker:
         live_batch.remaining_request_ids.discard(release.request_id)
         if not live_batch.remaining_request_ids:
             del self.live_batches[batch_id]
+
+    def release_features(self, release: ReleaseFeatures) -> None:
+        if self._shared_slab is None:
+            for item in release.released:
+                self.release(item)
+            return
+        released_ids = {item.request_id for item in release.released}
+        for item in release.released:
+            self._request_to_slot.pop(item.request_id, None)
+            self.live_features.pop(item.request_id, None)
+            batch_id = self._request_to_batch.pop(item.request_id, None)
+            if batch_id is not None:
+                live_batch = self.live_batches.get(batch_id)
+                if live_batch is not None:
+                    live_batch.remaining_request_ids.discard(item.request_id)
+                    if not live_batch.remaining_request_ids:
+                        del self.live_batches[batch_id]
+        for move in release.moves:
+            if move.request_id in released_ids:
+                continue
+            self._request_to_slot[move.request_id] = move.dst_slot_id
+        self._rebuild_shared_free_slots()
+
+    def _acquire_shared_slot(self) -> int:
+        if self._free_slot_ids is None or not self._free_slot_ids:
+            raise RuntimeError(
+                f"VLM shared prefix slab is full ({len(self._request_to_slot)} active slots)"
+            )
+        return self._free_slot_ids.pop()
+
+    def _rebuild_shared_free_slots(self) -> None:
+        if self._shared_slab is None:
+            return
+        used_slots = set(self._request_to_slot.values())
+        # Reserve the dense prefix needed by active + already-sent-but-not-yet-admitted requests.
+        # This prevents VLM from overwriting rows that AE will compact/admit into.
+        dense_reserve = len(self._request_to_slot)
+        free_slots = [
+            slot_id
+            for slot_id in range(dense_reserve, self._shared_slab.capacity)
+            if slot_id not in used_slots
+        ]
+        self._free_slot_ids = list(reversed(free_slots))
 
 
 class VLMProcess:
@@ -213,6 +385,30 @@ class VLMProcess:
             if isinstance(message, Shutdown):
                 self._prefix_queue.put(message)
                 return
+            if isinstance(message, VLMWarmupRequest):
+                try:
+                    self._prefix_queue.put(self.worker.handle_warmup_request(message))
+                except Exception as exc:
+                    self._prefix_queue.put(
+                        WorkerError(
+                            request_id=message.request_id,
+                            error=str(exc),
+                            traceback=traceback.format_exc(),
+                        )
+                    )
+                continue
+            if isinstance(message, VLMInitPrefixSlabRequest):
+                try:
+                    self._prefix_queue.put(self.worker.handle_init_prefix_slab_request(message))
+                except Exception as exc:
+                    self._prefix_queue.put(
+                        WorkerError(
+                            request_id=message.request_id,
+                            error=str(exc),
+                            traceback=traceback.format_exc(),
+                        )
+                    )
+                continue
             if isinstance(message, BatchRequestEnvelope):
                 if not self._defer_until_live_feature_capacity(message, len(message.request_ids)):
                     continue
@@ -259,8 +455,14 @@ class VLMProcess:
                 return
             if isinstance(message, ReleaseFeature):
                 self.worker.release(message)
+            elif isinstance(message, ReleaseFeatures):
+                self.worker.release_features(message)
 
-    def _put_prefix_ready(self, ready: PrefixReady) -> None:
+    def _put_prefix_ready(self, ready: PrefixReady | PrefixSlotReady) -> None:
+        if isinstance(ready, PrefixSlotReady):
+            slab_message = self.worker.shared_slab_ready_message
+            if slab_message is not None:
+                self._prefix_queue.put(slab_message)
         timing = dict(ready.timing or {})
         timing["_prefix_enqueue_ns"] = float(time.monotonic_ns())
         self._prefix_queue.put(replace(ready, timing=timing))
@@ -364,12 +566,11 @@ def _vlm_request_queue_timings(
     dequeue_start_ns: int | None,
     dequeue_ns: int,
 ) -> tuple[float, float]:
+    # Same attribution as queue_wait_and_transfer_ms: exclude blocked empty-queue
+    # wait from transfer when dequeue_start precedes enqueue.
     if dequeue_start_ns is None:
         return max(0.0, (dequeue_ns - enqueue_ns) / 1_000_000), 0.0
-    return (
-        max(0.0, (dequeue_start_ns - enqueue_ns) / 1_000_000),
-        max(0.0, (dequeue_ns - dequeue_start_ns) / 1_000_000),
-    )
+    return queue_wait_and_transfer_ms(enqueue_ns, dequeue_start_ns, dequeue_ns)
 
 
 def _move_tensors_to_device(value: Any, device: str) -> Any:

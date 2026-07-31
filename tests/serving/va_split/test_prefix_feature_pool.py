@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from gr00t.model.va_split_types import Gr00tPrefixFeature
-from gr00t.serving.va_split.prefix_feature_pool import PrefixFeatureLanePool
+from gr00t.serving.va_split.prefix_feature_pool import PrefixFeatureLanePool, SharedPrefixFeatureSlab
 
 
 def _feature(fill: float) -> Gr00tPrefixFeature:
@@ -67,3 +67,26 @@ def test_prefix_feature_pool_rejects_non_single_row_feature():
 
     with pytest.raises(ValueError, match="leading batch dimension of 1"):
         pool.put_lane(0, bad)
+
+
+def test_shared_prefix_slab_writes_stable_slots_and_returns_views():
+    source = Gr00tPrefixFeature(
+        backbone_features=torch.stack([_feature(1.0).backbone_features[0], _feature(2.0).backbone_features[0]]),
+        backbone_attention_mask=torch.ones(2, 3, dtype=torch.bool),
+        state_features=torch.stack([_feature(1.0).state_features[0], _feature(2.0).state_features[0]]),
+        embodiment_id=torch.tensor([1, 2], dtype=torch.long),
+    )
+    slab = SharedPrefixFeatureSlab.allocate(source, capacity=4, copy_feature=True)
+
+    view = slab.view_prefix_batch(0, 2)
+
+    torch.testing.assert_close(view.backbone_features[:, 0, 0], torch.tensor([1.0, 2.0]))
+    torch.testing.assert_close(view.state_features[:, 0, 0], torch.tensor([11.0, 12.0]))
+    view.backbone_features[1, 0, 0] = 9.0
+    assert slab.feature.backbone_features[1, 0, 0].item() == 9.0
+
+    slab.write_slot(3, _feature(5.0))
+    torch.testing.assert_close(
+        slab.view_prefix_batch(3, 1).backbone_features[:, 0, 0],
+        torch.tensor([5.0]),
+    )

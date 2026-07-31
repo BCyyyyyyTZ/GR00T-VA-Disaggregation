@@ -44,6 +44,108 @@ _GATED_BACKBONE_HINT = (
 _GATED_MARKERS = ("gated repo", "is restricted", "access to model", "401 client error")
 
 
+def _patch_qwen3_vl_vision_attn_max_seqlen_for_compile() -> bool:
+    """Make Qwen3-VL vision FA2 pass Python ints into flash_attn under torch.compile.
+
+    Upstream transformers (see HF #44973) computes
+    ``max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()`` and forwards the
+    0-d tensor to ``flash_attn_varlen_func``. Eager mode coerces it; Dynamo
+    leaves a FakeTensor and flash_attn rejects it. Converting with ``.item()``
+    matches the released fix.
+    """
+    if not _QWEN3VL_AVAILABLE:
+        return False
+    try:
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionAttention
+    except ImportError:
+        return False
+
+    forward = Qwen3VLVisionAttention.forward
+    if getattr(forward, "_gr00t_fa2_max_seqlen_item_patched", False):
+        return True
+
+    def patched_forward(
+        self,
+        hidden_states,
+        cu_seqlens,
+        rotary_pos_emb=None,
+        position_embeddings=None,
+        **kwargs,
+    ):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+            apply_rotary_pos_emb_vision,
+            eager_attention_forward,
+        )
+
+        seq_length = hidden_states.shape[0]
+        query_states, key_states, value_states = (
+            self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+        )
+        cos, sin = position_embeddings
+        query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+
+        query_states = query_states.transpose(0, 1).unsqueeze(0)
+        key_states = key_states.transpose(0, 1).unsqueeze(0)
+        value_states = value_states.transpose(0, 1).unsqueeze(0)
+
+        attention_interface = eager_attention_forward
+        if self.config._attn_implementation != "eager":
+            attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+
+        if self.config._attn_implementation == "flash_attention_2":
+            # flash_attn_varlen requires Python int max_seqlen under torch.compile.
+            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+            attn_output, _ = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask=None,
+                scaling=self.scaling,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                cu_seq_lens_q=cu_seqlens,
+                cu_seq_lens_k=cu_seqlens,
+                max_length_q=max_seqlen,
+                max_length_k=max_seqlen,
+                is_causal=False,
+                **kwargs,
+            )
+        else:
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            splits = [
+                torch.split(tensor, lengths.tolist(), dim=2)
+                for tensor in (query_states, key_states, value_states)
+            ]
+            attn_outputs = [
+                attention_interface(
+                    self,
+                    q,
+                    k,
+                    v,
+                    attention_mask=None,
+                    scaling=self.scaling,
+                    dropout=0.0 if not self.training else self.attention_dropout,
+                    is_causal=False,
+                    **kwargs,
+                )[0]
+                for q, k, v in zip(*splits)
+            ]
+            attn_output = torch.cat(attn_outputs, dim=1)
+
+        attn_output = attn_output.reshape(seq_length, -1).contiguous()
+        attn_output = self.proj(attn_output)
+        return attn_output
+
+    patched_forward._gr00t_fa2_max_seqlen_item_patched = True  # type: ignore[attr-defined]
+    Qwen3VLVisionAttention.forward = patched_forward
+    logger.info(
+        "Patched Qwen3VLVisionAttention.forward to use max_seqlen.item() for "
+        "torch.compile + flash_attention_2 compatibility"
+    )
+    return True
+
+
 def _is_gated_repo_error(exc: BaseException) -> bool:
     """True if ``exc`` (or any exception it wraps) is a gated/forbidden HF download.
 
@@ -161,6 +263,8 @@ class Qwen3Backbone(torch.nn.Module):
                 "pip install transformers>=4.57.0"
             )
 
+        _patch_qwen3_vl_vision_attn_max_seqlen_for_compile()
+
         super().__init__()
 
         # Add attention kwargs
@@ -190,9 +294,25 @@ class Qwen3Backbone(torch.nn.Module):
                 raise RuntimeError(_GATED_BACKBONE_HINT.format(model_name=model_name)) from exc
             raise
 
-        # needed since we don't use these layers. Also saves compute
+        # Official GR00T practice (see NVIDIA Isaac-GR00T FAQ): keep only the first
+        # ``select_layer`` LLM layers for VLA features. Released GR00T-N1.7-3B
+        # checkpoints set select_layer=16; from_pretrained must honor that value
+        # (do not substitute the dataclass training default).
+        n_layers_before = len(self.model.language_model.layers)
+        if select_layer <= 0:
+            raise ValueError(
+                f"select_layer must be a positive layer count (got {select_layer}); "
+                "official GR00T checkpoints use e.g. 16"
+            )
         while len(self.model.language_model.layers) > select_layer:
             self.model.language_model.layers.pop(-1)
+        n_layers_after = len(self.model.language_model.layers)
+        logger.info(
+            "Qwen3Backbone: retained %d/%d LLM layers (select_layer=%d, official GR00T truncation)",
+            n_layers_after,
+            n_layers_before,
+            select_layer,
+        )
 
         self.select_layer = select_layer
         self.set_trainable_parameters(tune_llm, tune_visual, tune_top_llm_layers)
@@ -359,8 +479,13 @@ class Qwen3Backbone(torch.nn.Module):
         # 0. Set frozen module to eval
         keys_to_use = ["input_ids", "attention_mask", "pixel_values", "image_grid_thw"]
         vl_input = {k: vl_input[k] for k in keys_to_use}
-        outputs = self.model(**vl_input, output_hidden_states=True)
-        outputs = outputs.hidden_states[-1]
+        # Prefer the inner multimodal model's last_hidden_state over
+        # ForConditionalGeneration(..., output_hidden_states=True).
+        # The latter relies on transformers monkey-patching every decoder layer
+        # to collect intermediates, which breaks under torch.compile
+        # (KeyError: 'hidden_states'). Layers past select_layer are already
+        # truncated at init, so last_hidden_state is the selected representation.
+        outputs = self.model.model(**vl_input).last_hidden_state
         image_mask = vl_input["input_ids"] == self.model.config.image_token_id
         attention_mask = vl_input["attention_mask"] == 1
         return BatchFeature(

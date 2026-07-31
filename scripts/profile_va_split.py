@@ -15,17 +15,16 @@ from typing import Any
 import numpy as np
 import torch
 
+from gr00t.serving.va_split.timing import va_split_cuda_sync_enabled
+
 DEFAULT_MODEL_PATH = "/data1/miliang/models/GR00T-N1.7-3B"
 DEFAULT_EMBODIMENT_TAG = "real_g1_relative_eef_relative_joints"
-COMPILE_WARMUP_MAX_BATCH_SIZE = 32
-COMPILE_WARMUP_BATCH_PLAN: tuple[tuple[int, int], ...] = (
-    (1, 2),
-    (4, 1),
-    (8, 2),
-    (16, 1),
-    (20, 2),
-    (24, 1),
-    (32, 1),
+COMPILE_WARMUP_MAX_BATCH_SIZE = 24
+# Static-shape AE compile (dynamic=False): warm every batch size once via the
+# online lane-pool / step_once path (see AEWorker.warmup_denoise_batch).
+# N=24 matches default max_prefix_slots (= max_vlm_batch * 3).
+COMPILE_WARMUP_BATCH_PLAN: tuple[tuple[int, int], ...] = tuple(
+    (batch_size, 1) for batch_size in range(1, 25)
 )
 PYTORCH_COMPILE_MODES = (
     "default",
@@ -50,6 +49,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--num-requests", type=int, default=200)
     parser.add_argument("--request-rate-hz", type=float, default=8.0)
+    parser.add_argument(
+        "--arrival-seed",
+        type=int,
+        default=0,
+        help="RNG seed for Poisson inter-arrival times (OpenPI-compatible)",
+    )
     parser.add_argument("--max-inflight", type=int, default=999)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--denoising-steps", type=int, default=4)
@@ -173,17 +178,22 @@ def build_synthetic_observation(policy, prompt: str) -> dict[str, Any]:
     observation: dict[str, Any] = {"video": {}, "state": {}, "language": {}}
     video_horizon = len(modality_configs["video"].delta_indices)
     for key in modality_configs["video"].modality_keys:
-        observation["video"][key] = np.zeros(
-            (1, video_horizon, image_h, image_w, 3),
+        # Random pixels: all-zero images are fine for latency profiling, but
+        # all-zero *state* breaks relative EEF rot6d decode (norm=0 -> NaN/SVD).
+        observation["video"][key] = np.random.randint(
+            0,
+            256,
+            size=(1, video_horizon, image_h, image_w, 3),
             dtype=np.uint8,
         )
 
     state_horizon = len(modality_configs["state"].delta_indices)
     for key in modality_configs["state"].modality_keys:
-        observation["state"][key] = np.zeros(
-            (1, state_horizon, _state_dim(processor, embodiment_value, key)),
-            dtype=np.float32,
-        )
+        observation["state"][key] = np.random.randn(
+            1,
+            state_horizon,
+            _state_dim(processor, embodiment_value, key),
+        ).astype(np.float32)
 
     language_key = modality_configs["language"].modality_keys[0]
     observation["language"][language_key] = [[prompt]]
@@ -271,15 +281,40 @@ def _repeat_batch_observation(value: Any, batch_size: int) -> Any:
 
 def warmup_pytorch_compile_shapes(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -> None:
     warmup_policy = getattr(policy, "_policy", policy) if args.mode == "monolithic-batch" else policy
-    for batch_size, repeats in pytorch_compile_warmup_batch_plan(
-        profile_warmup_max_batch_size(args)
-    ):
+    batch_plan = pytorch_compile_warmup_batch_plan(profile_warmup_max_batch_size(args))
+    if hasattr(warmup_policy, "warmup_ae_compile_shapes"):
+        warmup_policy.warmup_ae_compile_shapes(copy.deepcopy(sample_obs), batch_plan)
+        return
+    for batch_size, repeats in batch_plan:
         observation = _make_fixed_size_batch_observation(sample_obs, batch_size)
         for _ in range(repeats):
             warmup_policy.get_action(copy.deepcopy(observation))
 
 
+def warmup_va_split_service(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.mode not in {"split-no-mps", "split-mps"}:
+        return
+    if hasattr(policy, "warmup_va_split_prefix_slab"):
+        policy.warmup_va_split_prefix_slab(copy.deepcopy(sample_obs))
+
+
+def make_poisson_arrival_times(*, num_requests: int, request_rate_hz: float, seed: int) -> np.ndarray:
+    """Return absolute offsets (seconds) for a Poisson arrival process.
+
+    Inter-arrival times are i.i.d. Exp(request_rate_hz); offsets are the cumsum,
+    matching VL-A-Disaggregation / OpenPI profile behavior.
+    """
+    if num_requests <= 0:
+        raise ValueError("num_requests must be positive")
+    if request_rate_hz <= 0:
+        raise ValueError("request_rate_hz must be positive")
+    rng = np.random.default_rng(seed)
+    inter_arrivals = rng.exponential(scale=1.0 / request_rate_hz, size=num_requests)
+    return np.cumsum(inter_arrivals, dtype=np.float64)
+
+
 def run_workload(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    warmup_va_split_service(policy, sample_obs, args)
     if args.pytorch_compile_mode is not None:
         warmup_pytorch_compile_shapes(policy, sample_obs, args)
     for _ in range(args.warmup_requests):
@@ -290,6 +325,16 @@ def run_workload(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -
     errors: list[str] = []
     semaphore = threading.Semaphore(args.max_inflight)
     start_s = time.perf_counter()
+    if args.request_rate_hz > 0:
+        arrival_offsets_s = make_poisson_arrival_times(
+            num_requests=args.num_requests,
+            request_rate_hz=args.request_rate_hz,
+            seed=args.arrival_seed,
+        )
+        arrival_process = "poisson"
+    else:
+        arrival_offsets_s = np.zeros(args.num_requests, dtype=np.float64)
+        arrival_process = "as_fast_as_possible"
 
     def one_request(index: int):
         del index
@@ -303,15 +348,13 @@ def run_workload(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -
             return elapsed, timing, action
 
     futures = []
-    interval_s = 0.0 if args.request_rate_hz <= 0 else 1.0 / args.request_rate_hz
     with ThreadPoolExecutor(max_workers=max(1, args.max_inflight)) as executor:
-        next_submit_s = time.perf_counter()
         for index in range(args.num_requests):
+            target_s = start_s + float(arrival_offsets_s[index])
             now = time.perf_counter()
-            if now < next_submit_s:
-                time.sleep(next_submit_s - now)
+            if now < target_s:
+                time.sleep(target_s - now)
             futures.append(executor.submit(one_request, index))
-            next_submit_s += interval_s
         for future in as_completed(futures, timeout=args.timeout_s):
             try:
                 elapsed, timing, _ = future.result(timeout=0)
@@ -328,6 +371,8 @@ def run_workload(policy, sample_obs: dict[str, Any], args: argparse.Namespace) -
         "errors": errors[:5],
         "throughput_req_s": round(len(latency_ms) / wall_s, 3) if wall_s > 0 else 0.0,
         "latency_ms": [round(value, 3) for value in latency_ms],
+        "arrival_process": arrival_process,
+        "arrival_seed": int(args.arrival_seed) if arrival_process == "poisson" else None,
         **summarize_latencies(latency_ms),
         "timing_means": _mean_timing_fields(timings),
     }
@@ -365,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
             "denoising_steps": args.denoising_steps,
             "num_requests": args.num_requests,
             "request_rate_hz": args.request_rate_hz,
+            "arrival_seed": args.arrival_seed,
             "max_inflight": args.max_inflight,
             "scheduler": {
                 "batch_size": args.batch_size,
@@ -381,6 +427,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.pytorch_compile_mode is not None
                     else None
                 ),
+                "va_split_cuda_sync": va_split_cuda_sync_enabled(),
             },
             "workload": workload,
             "cuda_memory": cuda_memory_summary(),

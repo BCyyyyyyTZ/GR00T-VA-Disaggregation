@@ -6,7 +6,15 @@ import pytest
 import torch
 
 from gr00t.model.va_split_types import Gr00tPrefixFeature
-from gr00t.serving.va_split.types import ReleaseFeature, RequestEnvelope, Shutdown
+from gr00t.serving.va_split.types import (
+    PrefixSlabReady,
+    PrefixSlotMove,
+    PrefixSlotReady,
+    ReleaseFeature,
+    ReleaseFeatures,
+    RequestEnvelope,
+    Shutdown,
+)
 from gr00t.serving.va_split.vlm_process import VLMProcess, VLMWorker
 
 
@@ -96,6 +104,79 @@ def test_vlm_worker_enforces_live_feature_capacity_until_release():
 
     worker.release(ReleaseFeature(request_id="req-1", slot_id=-1))
     assert worker.handle_request(_request("req-2")).request_id == "req-2"
+
+
+def test_vlm_worker_shared_slab_returns_slot_messages_without_feature_payloads():
+    model = FakeVLMModel()
+    worker = VLMWorker(model=model, device="cpu", max_live_features=4)
+
+    ready = worker.handle_batch([_request("req-0"), _request("req-1")])
+    slab_ready = worker.shared_slab_ready_message
+
+    assert isinstance(slab_ready, PrefixSlabReady)
+    assert slab_ready.capacity == 4
+    assert [message.request_id for message in ready] == ["req-0", "req-1"]
+    assert all(isinstance(message, PrefixSlotReady) for message in ready)
+    assert [message.slot_id for message in ready] == [0, 1]
+    assert not hasattr(ready[0], "feature")
+    torch.testing.assert_close(
+        slab_ready.feature.state_features[:2, 0, :],
+        torch.zeros(2, 2),
+    )
+    worker.release_features(
+        ReleaseFeatures(
+            released=(ReleaseFeature(request_id="req-0", slot_id=0),),
+            moves=(PrefixSlotMove(request_id="req-1", src_slot_id=1, dst_slot_id=0),),
+            active_count=1,
+        )
+    )
+    reused = worker.handle_request(_request("req-2"))
+
+    assert isinstance(reused, PrefixSlotReady)
+    assert reused.slot_id == 1
+
+
+def test_vlm_worker_updates_shared_slot_mapping_from_ae_compact_moves():
+    worker = VLMWorker(model=FakeVLMModel(), device="cpu", max_live_features=4)
+    worker.handle_batch([_request("req-0"), _request("req-1"), _request("req-2")])
+
+    worker.release_features(
+        ReleaseFeatures(
+            released=(ReleaseFeature(request_id="req-0", slot_id=0),),
+            moves=(
+                PrefixSlotMove(request_id="req-1", src_slot_id=1, dst_slot_id=0),
+                PrefixSlotMove(request_id="req-2", src_slot_id=2, dst_slot_id=1),
+            ),
+            active_count=2,
+        )
+    )
+
+    assert worker._request_to_slot == {"req-1": 0, "req-2": 1}
+    assert worker.available_live_feature_slots == 2
+    ready = worker.handle_request(_request("req-3"))
+    assert isinstance(ready, PrefixSlotReady)
+    assert ready.slot_id == 2
+
+
+def test_vlm_worker_reserves_dense_compact_targets_until_moves_arrive():
+    worker = VLMWorker(model=FakeVLMModel(), device="cpu", max_live_features=4)
+    worker.handle_batch([_request("req-0"), _request("req-1")])
+
+    # AE has compacted req-1 from row 1 -> row 0. VLM should allocate the
+    # next prefix at the dense tail row 1, which AE can admit without gather.
+    worker.release_features(
+        ReleaseFeatures(
+            released=(ReleaseFeature(request_id="req-0", slot_id=0),),
+            moves=(PrefixSlotMove(request_id="req-1", src_slot_id=1, dst_slot_id=0),),
+            active_count=1,
+        )
+    )
+    first = worker.handle_request(_request("req-2"))
+    assert isinstance(first, PrefixSlotReady)
+    assert first.slot_id == 1
+    second = worker.handle_request(_request("req-3"))
+    assert isinstance(second, PrefixSlotReady)
+    assert second.slot_id == 2
 
 
 def test_vlm_process_fcfs_batches_compatible_ready_requests():
